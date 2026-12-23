@@ -96,6 +96,10 @@ note: rerun the build with `cargo build -vv | grep ort-sys` to see debug message
 					};
 
 					log::debug!("falling back to dist with features '{}' due to lax-feature-matching", dist.features_str());
+					println!(
+						"cargo:warning=ort-sys: no prebuilt binaries match the requested feature set '{feature_set}'; lax-feature-matching is using '{}' instead, so requested EPs/features missing from that build will fall back at runtime",
+						dist.features_str()
+					);
 					dist.clone()
 				} else {
 					if !best_dists.is_empty() {
