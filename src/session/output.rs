@@ -1,4 +1,4 @@
-use alloc::string::String;
+use alloc::{string::String, sync::Arc};
 use core::{
 	iter::FusedIterator,
 	mem::ManuallyDrop,
@@ -20,8 +20,7 @@ use crate::{
 /// ```
 /// # use ort::{value::TensorRef, session::{builder::GraphOptimizationLevel, Session}};
 /// # fn main() -> ort::Result<()> {
-/// # let env = ort::test_util::test_env().clone();
-/// let mut session = Session::builder(&env)?.commit_from_file("tests/data/upsample.onnx")?;
+/// let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 /// let input = ndarray::Array4::<f32>::zeros((1, 64, 64, 3));
 /// let outputs = session.run(ort::inputs![TensorRef::from_array_view(&input)?])?;
 ///
@@ -35,21 +34,21 @@ use crate::{
 ///
 /// [`Session`]: crate::session::Session
 #[derive(Debug)]
-pub struct SessionOutputs<'r> {
-	keys: SmallVec<[&'r str; STACK_SESSION_OUTPUTS]>,
-	values: SmallVec<[DynValue; STACK_SESSION_OUTPUTS]>,
+pub struct SessionOutputs {
+	keys: SmallVec<[Option<Arc<str>>; STACK_SESSION_OUTPUTS]>,
+	values: SmallVec<[Option<DynValue>; STACK_SESSION_OUTPUTS]>,
 	effective_len: usize
 }
 
-unsafe impl Send for SessionOutputs<'_> {}
+unsafe impl Send for SessionOutputs {}
 
-impl<'r> SessionOutputs<'r> {
-	pub(crate) fn new(output_names: SmallVec<[&'r str; STACK_SESSION_OUTPUTS]>, output_values: SmallVec<[DynValue; STACK_SESSION_OUTPUTS]>) -> Self {
+impl SessionOutputs {
+	pub(crate) fn new(output_names: SmallVec<[Arc<str>; STACK_SESSION_OUTPUTS]>, output_values: SmallVec<[DynValue; STACK_SESSION_OUTPUTS]>) -> Self {
 		debug_assert_eq!(output_names.len(), output_values.len());
 		Self {
 			effective_len: output_names.len(),
-			keys: output_names,
-			values: output_values
+			keys: output_names.into_iter().map(Some).collect(),
+			values: output_values.into_iter().map(Some).collect()
 		}
 	}
 
@@ -65,7 +64,7 @@ impl<'r> SessionOutputs<'r> {
 		let key = key.as_ref();
 		assert!(!key.is_empty(), "output name cannot be empty");
 		for k in &self.keys {
-			if &key == k {
+			if Some(key) == k.as_deref() {
 				return true;
 			}
 		}
@@ -76,8 +75,8 @@ impl<'r> SessionOutputs<'r> {
 		let key = key.as_ref();
 		assert!(!key.is_empty(), "output name cannot be empty");
 		for (i, k) in self.keys.iter().enumerate() {
-			if &key == k {
-				return Some(&self.values[i]);
+			if Some(key) == k.as_deref() {
+				return self.values[i].as_ref();
 			}
 		}
 		None
@@ -87,8 +86,8 @@ impl<'r> SessionOutputs<'r> {
 		let key = key.as_ref();
 		assert!(!key.is_empty(), "output name cannot be empty");
 		for (i, k) in self.keys.iter().enumerate() {
-			if &key == k {
-				return Some(&mut self.values[i]);
+			if Some(key) == k.as_deref() {
+				return self.values[i].as_mut();
 			}
 		}
 		None
@@ -98,10 +97,11 @@ impl<'r> SessionOutputs<'r> {
 		let key = key.as_ref();
 		assert!(!key.is_empty(), "output name cannot be empty");
 		for (i, k) in self.keys.iter_mut().enumerate() {
-			if &key == k {
-				*k = "";
+			if Some(key) == k.as_deref() {
+				let value = self.values[i].take()?;
+				*k = None;
 				self.effective_len -= 1;
-				return Some(DynValue::clone_of(&self.values[i]));
+				return Some(value);
 			}
 		}
 		None
@@ -113,14 +113,14 @@ impl<'r> SessionOutputs<'r> {
 		self.effective_len
 	}
 
-	pub fn keys(&self) -> Keys<'_, 'r> {
+	pub fn keys(&self) -> Keys<'_> {
 		Keys {
 			iter: self.keys.iter(),
 			effective_len: self.effective_len
 		}
 	}
 
-	pub fn values(&self) -> Values<'_, 'r> {
+	pub fn values(&self) -> Values<'_> {
 		Values {
 			key_iter: self.keys.iter(),
 			value_iter: self.values.iter(),
@@ -128,7 +128,7 @@ impl<'r> SessionOutputs<'r> {
 		}
 	}
 
-	pub fn values_mut(&mut self) -> ValuesMut<'_, 'r> {
+	pub fn values_mut(&mut self) -> ValuesMut<'_> {
 		ValuesMut {
 			key_iter: self.keys.iter(),
 			value_iter: self.values.iter_mut(),
@@ -136,7 +136,7 @@ impl<'r> SessionOutputs<'r> {
 		}
 	}
 
-	pub fn iter(&self) -> Iter<'_, 'r> {
+	pub fn iter(&self) -> Iter<'_> {
 		Iter {
 			key_iter: self.keys.iter(),
 			value_iter: self.values.iter(),
@@ -144,7 +144,7 @@ impl<'r> SessionOutputs<'r> {
 		}
 	}
 
-	pub fn iter_mut(&mut self) -> IterMut<'_, 'r> {
+	pub fn iter_mut(&mut self) -> IterMut<'_> {
 		IterMut {
 			key_iter: self.keys.iter(),
 			value_iter: self.values.iter_mut(),
@@ -153,27 +153,27 @@ impl<'r> SessionOutputs<'r> {
 	}
 }
 
-impl<'x, 'r> IntoIterator for &'x SessionOutputs<'r> {
-	type IntoIter = Iter<'x, 'r>;
-	type Item = (&'r str, ValueRef<'x>);
+impl<'x> IntoIterator for &'x SessionOutputs {
+	type IntoIter = Iter<'x>;
+	type Item = (&'x str, ValueRef<'x>);
 
 	fn into_iter(self) -> Self::IntoIter {
 		self.iter()
 	}
 }
 
-impl<'x, 'r> IntoIterator for &'x mut SessionOutputs<'r> {
-	type IntoIter = IterMut<'x, 'r>;
-	type Item = (&'r str, ValueRefMut<'x>);
+impl<'x> IntoIterator for &'x mut SessionOutputs {
+	type IntoIter = IterMut<'x>;
+	type Item = (&'x str, ValueRefMut<'x>);
 
 	fn into_iter(self) -> Self::IntoIter {
 		self.iter_mut()
 	}
 }
 
-impl<'r> IntoIterator for SessionOutputs<'r> {
-	type IntoIter = IntoIter<'r>;
-	type Item = (&'r str, DynValue);
+impl IntoIterator for SessionOutputs {
+	type IntoIter = IntoIter;
+	type Item = (Arc<str>, DynValue);
 
 	fn into_iter(self) -> Self::IntoIter {
 		let this = ManuallyDrop::new(self);
@@ -187,65 +187,68 @@ impl<'r> IntoIterator for SessionOutputs<'r> {
 	}
 }
 
-impl Index<&str> for SessionOutputs<'_> {
+impl Index<&str> for SessionOutputs {
 	type Output = DynValue;
 	fn index(&self, key: &str) -> &Self::Output {
 		self.get(key).unwrap_or_else(|| panic!("no output named `{key}`"))
 	}
 }
 
-impl IndexMut<&str> for SessionOutputs<'_> {
+impl IndexMut<&str> for SessionOutputs {
 	fn index_mut(&mut self, key: &str) -> &mut Self::Output {
 		self.get_mut(key).unwrap_or_else(|| panic!("no output named `{key}`"))
 	}
 }
 
-impl Index<String> for SessionOutputs<'_> {
+impl Index<String> for SessionOutputs {
 	type Output = DynValue;
 	fn index(&self, key: String) -> &Self::Output {
 		self.get(&key).unwrap_or_else(|| panic!("no output named `{key}`"))
 	}
 }
 
-impl IndexMut<String> for SessionOutputs<'_> {
+impl IndexMut<String> for SessionOutputs {
 	fn index_mut(&mut self, key: String) -> &mut Self::Output {
 		self.get_mut(&key).unwrap_or_else(|| panic!("no output named `{key}`"))
 	}
 }
 
-impl Index<usize> for SessionOutputs<'_> {
+impl Index<usize> for SessionOutputs {
 	type Output = DynValue;
 	fn index(&self, index: usize) -> &Self::Output {
-		if index >= self.values.len() {
-			panic!("attempted to index output #{index} when there are only {} outputs", self.values.len());
+		match self.values.get(index) {
+			Some(Some(value)) => value,
+			Some(None) => panic!("output #{index} was removed"),
+			None => panic!("attempted to index output #{index} when there are only {} outputs", self.values.len())
 		}
-		&self.values[index]
 	}
 }
 
-impl IndexMut<usize> for SessionOutputs<'_> {
+impl IndexMut<usize> for SessionOutputs {
 	fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-		if index >= self.values.len() {
-			panic!("attempted to index output #{index} when there are only {} outputs", self.values.len());
+		let num_outputs = self.values.len();
+		match self.values.get_mut(index) {
+			Some(Some(value)) => value,
+			Some(None) => panic!("output #{index} was removed"),
+			None => panic!("attempted to index output #{index} when there are only {num_outputs} outputs")
 		}
-		&mut self.values[index]
 	}
 }
 
-pub struct Keys<'x, 'r> {
-	iter: core::slice::Iter<'x, &'r str>,
+pub struct Keys<'x> {
+	iter: core::slice::Iter<'x, Option<Arc<str>>>,
 	effective_len: usize
 }
 
-impl<'r> Iterator for Keys<'_, 'r> {
-	type Item = &'r str;
+impl<'x> Iterator for Keys<'x> {
+	type Item = &'x str;
 
 	fn next(&mut self) -> Option<Self::Item> {
 		loop {
 			match self.iter.next() {
 				None => return None,
-				Some(&"") => continue,
-				Some(x) => {
+				Some(None) => continue,
+				Some(Some(x)) => {
 					self.effective_len -= 1;
 					return Some(x);
 				}
@@ -258,29 +261,24 @@ impl<'r> Iterator for Keys<'_, 'r> {
 	}
 }
 
-impl ExactSizeIterator for Keys<'_, '_> {}
-impl FusedIterator for Keys<'_, '_> {}
+impl ExactSizeIterator for Keys<'_> {}
+impl FusedIterator for Keys<'_> {}
 
-pub struct Values<'x, 'k> {
-	value_iter: core::slice::Iter<'x, DynValue>,
-	key_iter: core::slice::Iter<'x, &'k str>,
+pub struct Values<'x> {
+	value_iter: core::slice::Iter<'x, Option<DynValue>>,
+	key_iter: core::slice::Iter<'x, Option<Arc<str>>>,
 	effective_len: usize
 }
 
-impl<'x> Iterator for Values<'x, '_> {
+impl<'x> Iterator for Values<'x> {
 	type Item = ValueRef<'x>;
 
 	fn next(&mut self) -> Option<Self::Item> {
 		loop {
-			match self.key_iter.next() {
-				None => return None,
-				Some(&"") => {
-					self.value_iter.next();
-				}
-				Some(_) => {
-					self.effective_len -= 1;
-					return self.value_iter.next().map(DynValue::view);
-				}
+			self.key_iter.next()?;
+			if let Some(value) = self.value_iter.next()? {
+				self.effective_len -= 1;
+				return Some(value.view());
 			}
 		}
 	}
@@ -290,29 +288,24 @@ impl<'x> Iterator for Values<'x, '_> {
 	}
 }
 
-impl ExactSizeIterator for Values<'_, '_> {}
-impl FusedIterator for Values<'_, '_> {}
+impl ExactSizeIterator for Values<'_> {}
+impl FusedIterator for Values<'_> {}
 
-pub struct ValuesMut<'x, 'k> {
-	value_iter: core::slice::IterMut<'x, DynValue>,
-	key_iter: core::slice::Iter<'x, &'k str>,
+pub struct ValuesMut<'x> {
+	value_iter: core::slice::IterMut<'x, Option<DynValue>>,
+	key_iter: core::slice::Iter<'x, Option<Arc<str>>>,
 	effective_len: usize
 }
 
-impl<'x> Iterator for ValuesMut<'x, '_> {
+impl<'x> Iterator for ValuesMut<'x> {
 	type Item = ValueRefMut<'x>;
 
 	fn next(&mut self) -> Option<Self::Item> {
 		loop {
-			match self.key_iter.next() {
-				None => return None,
-				Some(&"") => {
-					self.value_iter.next();
-				}
-				Some(_) => {
-					self.effective_len -= 1;
-					return self.value_iter.next().map(DynValue::view_mut);
-				}
+			self.key_iter.next()?;
+			if let Some(value) = self.value_iter.next()? {
+				self.effective_len -= 1;
+				return Some(value.view_mut());
 			}
 		}
 	}
@@ -322,29 +315,25 @@ impl<'x> Iterator for ValuesMut<'x, '_> {
 	}
 }
 
-impl ExactSizeIterator for ValuesMut<'_, '_> {}
-impl FusedIterator for ValuesMut<'_, '_> {}
+impl ExactSizeIterator for ValuesMut<'_> {}
+impl FusedIterator for ValuesMut<'_> {}
 
-pub struct Iter<'x, 'k> {
-	value_iter: core::slice::Iter<'x, DynValue>,
-	key_iter: core::slice::Iter<'x, &'k str>,
+pub struct Iter<'x> {
+	value_iter: core::slice::Iter<'x, Option<DynValue>>,
+	key_iter: core::slice::Iter<'x, Option<Arc<str>>>,
 	effective_len: usize
 }
 
-impl<'x, 'k> Iterator for Iter<'x, 'k> {
-	type Item = (&'k str, ValueRef<'x>);
+impl<'x> Iterator for Iter<'x> {
+	type Item = (&'x str, ValueRef<'x>);
 
 	fn next(&mut self) -> Option<Self::Item> {
 		loop {
-			match self.key_iter.next() {
-				None => return None,
-				Some(&"") => {
-					self.value_iter.next();
-				}
-				Some(key) => {
-					self.effective_len -= 1;
-					return self.value_iter.next().map(|v| (*key, v.view()));
-				}
+			let key = self.key_iter.next()?;
+			let value = self.value_iter.next()?;
+			if let (Some(key), Some(value)) = (key, value) {
+				self.effective_len -= 1;
+				return Some((&**key, value.view()));
 			}
 		}
 	}
@@ -354,29 +343,25 @@ impl<'x, 'k> Iterator for Iter<'x, 'k> {
 	}
 }
 
-impl ExactSizeIterator for Iter<'_, '_> {}
-impl FusedIterator for Iter<'_, '_> {}
+impl ExactSizeIterator for Iter<'_> {}
+impl FusedIterator for Iter<'_> {}
 
-pub struct IterMut<'x, 'k> {
-	value_iter: core::slice::IterMut<'x, DynValue>,
-	key_iter: core::slice::Iter<'x, &'k str>,
+pub struct IterMut<'x> {
+	value_iter: core::slice::IterMut<'x, Option<DynValue>>,
+	key_iter: core::slice::Iter<'x, Option<Arc<str>>>,
 	effective_len: usize
 }
 
-impl<'x, 'k> Iterator for IterMut<'x, 'k> {
-	type Item = (&'k str, ValueRefMut<'x>);
+impl<'x> Iterator for IterMut<'x> {
+	type Item = (&'x str, ValueRefMut<'x>);
 
 	fn next(&mut self) -> Option<Self::Item> {
 		loop {
-			match self.key_iter.next() {
-				None => return None,
-				Some(&"") => {
-					self.value_iter.next();
-				}
-				Some(key) => {
-					self.effective_len -= 1;
-					return self.value_iter.next().map(|v| (*key, v.view_mut()));
-				}
+			let key = self.key_iter.next()?;
+			let value = self.value_iter.next()?;
+			if let (Some(key), Some(value)) = (key, value) {
+				self.effective_len -= 1;
+				return Some((&**key, value.view_mut()));
 			}
 		}
 	}
@@ -386,29 +371,25 @@ impl<'x, 'k> Iterator for IterMut<'x, 'k> {
 	}
 }
 
-impl ExactSizeIterator for IterMut<'_, '_> {}
-impl FusedIterator for IterMut<'_, '_> {}
+impl ExactSizeIterator for IterMut<'_> {}
+impl FusedIterator for IterMut<'_> {}
 
-pub struct IntoIter<'r> {
-	keys: smallvec::IntoIter<[&'r str; STACK_SESSION_OUTPUTS]>,
-	values: smallvec::IntoIter<[DynValue; STACK_SESSION_OUTPUTS]>,
+pub struct IntoIter {
+	keys: smallvec::IntoIter<[Option<Arc<str>>; STACK_SESSION_OUTPUTS]>,
+	values: smallvec::IntoIter<[Option<DynValue>; STACK_SESSION_OUTPUTS]>,
 	effective_len: usize
 }
 
-impl<'r> Iterator for IntoIter<'r> {
-	type Item = (&'r str, DynValue);
+impl Iterator for IntoIter {
+	type Item = (Arc<str>, DynValue);
 
 	fn next(&mut self) -> Option<Self::Item> {
 		loop {
-			match self.keys.next() {
-				None => return None,
-				Some("") => {
-					self.values.next();
-				}
-				Some(key) => {
-					self.effective_len -= 1;
-					return self.values.next().map(|v| (key, v));
-				}
+			let key = self.keys.next()?;
+			let value = self.values.next()?;
+			if let (Some(key), Some(value)) = (key, value) {
+				self.effective_len -= 1;
+				return Some((key, value));
 			}
 		}
 	}
@@ -418,20 +399,27 @@ impl<'r> Iterator for IntoIter<'r> {
 	}
 }
 
-impl ExactSizeIterator for IntoIter<'_> {}
-impl FusedIterator for IntoIter<'_> {}
+impl ExactSizeIterator for IntoIter {}
+impl FusedIterator for IntoIter {}
 
 #[cfg(test)]
 mod tests {
+	use alloc::sync::Arc;
+	use core::panic::AssertUnwindSafe;
+
 	use smallvec::smallvec;
 
 	use super::SessionOutputs;
-	use crate::{AsPointer, value::Tensor};
+	use crate::{
+		AsPointer, Result,
+		util::catch_unwind,
+		value::{DynValue, Tensor}
+	};
 
 	#[test]
-	fn test_iter_after_remove() -> crate::Result<()> {
+	fn test_iter_after_remove() -> Result<()> {
 		let tensor = || Tensor::from_array(([1_usize], vec![0.0_f32])).map(|t| t.into_dyn());
-		let mut outputs = SessionOutputs::new(smallvec!["a", "b", "c"], smallvec![tensor()?, tensor()?, tensor()?]);
+		let mut outputs = SessionOutputs::new(smallvec![Arc::from("a"), Arc::from("b"), Arc::from("c")], smallvec![tensor()?, tensor()?, tensor()?]);
 		outputs.remove("b");
 
 		// The last item of every iterator must be output `c`, not the removed `b`.
@@ -440,7 +428,97 @@ mod tests {
 		assert_eq!(outputs.values().last().map(|v| v.ptr()), Some(c));
 		assert_eq!(outputs.iter_mut().last().map(|(k, v)| (k, v.ptr())), Some(("c", c)));
 		assert_eq!(outputs.values_mut().last().map(|v| v.ptr()), Some(c));
-		assert_eq!(outputs.into_iter().last().map(|(k, v)| (k, v.ptr())), Some(("c", c)));
+		assert_eq!(outputs.into_iter().last().map(|(k, v)| (k, v.ptr())), Some(("c".into(), c)));
 		Ok(())
+	}
+
+	#[test]
+	fn test_remove_actually_removes() -> Result<()> {
+		let tensor = || Tensor::from_array(([1_usize], vec![0.0_f32])).map(|t| t.into_dyn());
+		let mut outputs = SessionOutputs::new(smallvec![Arc::from("a"), Arc::from("b")], smallvec![tensor()?, tensor()?]);
+		let mut b = outputs.remove("b").expect("");
+		assert_eq!(outputs.len(), 1);
+
+		assert_eq!(Arc::strong_count(&b.inner), 1);
+		b.try_extract_tensor_mut::<f32>()?.1[0] = 1.0;
+
+		assert!(outputs.remove("b").is_none());
+		assert!(outputs.get("b").is_none());
+		assert!(outputs.get_mut("b").is_none());
+		assert!(!outputs.contains_key("b"));
+		assert!(catch_unwind(AssertUnwindSafe(|| outputs[1].ptr())).is_err());
+		assert!(catch_unwind(AssertUnwindSafe(|| outputs["b"].ptr())).is_err());
+
+		let _ = &mut outputs[0];
+		assert_eq!(outputs.iter().count(), 1);
+		Ok(())
+	}
+
+	#[test]
+	fn test_access() -> Result<()> {
+		let tensor = |x: f32| Tensor::from_array(([1_usize], vec![x])).map(|t| t.into_dyn());
+		let mut outputs = SessionOutputs::new(smallvec![Arc::from("a"), Arc::from("b"), Arc::from("c")], smallvec![tensor(1.0)?, tensor(2.0)?, tensor(3.0)?]);
+
+		assert!(outputs.contains_key("a"));
+		assert!(!outputs.contains_key("d"));
+		assert!(outputs.get("d").is_none());
+		assert_eq!(outputs.keys().collect::<Vec<_>>(), ["a", "b", "c"]);
+		assert_eq!(outputs.keys().len(), 3);
+
+		let read = |v: &DynValue| v.try_extract_tensor::<f32>().map(|(_, d)| d[0]);
+		assert_eq!(read(&outputs[String::from("b")])?, 2.0);
+		assert_eq!(read(&outputs[2])?, 3.0);
+
+		outputs["a"].try_extract_tensor_mut::<f32>()?.1[0] = 10.0;
+		outputs[String::from("b")].try_extract_tensor_mut::<f32>()?.1[0] = 20.0;
+		outputs[2].try_extract_tensor_mut::<f32>()?.1[0] = 30.0;
+		outputs.get_mut("c").expect("c should be an output").try_extract_tensor_mut::<f32>()?.1[0] += 1.0;
+
+		let mut seen = Vec::new();
+		for (key, value) in &outputs {
+			seen.push((key, value.try_extract_tensor::<f32>()?.1[0]));
+		}
+		assert_eq!(seen, [("a", 10.0), ("b", 20.0), ("c", 31.0)]);
+
+		for (_, mut value) in &mut outputs {
+			value.try_extract_tensor_mut::<f32>()?.1[0] *= 2.0;
+		}
+		let values = outputs
+			.values()
+			.map(|v| v.try_extract_tensor::<f32>().map(|(_, d)| d[0]))
+			.collect::<Result<Vec<_>>>()?;
+		assert_eq!(values, [20.0, 40.0, 62.0]);
+
+		outputs.remove("b");
+		assert_eq!(outputs.keys().len(), 2);
+		assert_eq!(outputs.values().len(), 2);
+		assert_eq!(outputs.values_mut().len(), 2);
+		assert_eq!(outputs.iter().len(), 2);
+		assert_eq!(outputs.iter_mut().len(), 2);
+		assert_eq!(outputs.keys().collect::<Vec<_>>(), ["a", "c"]);
+
+		let mut into_iter = outputs.into_iter();
+		assert_eq!(into_iter.len(), 2);
+		assert_eq!(into_iter.next().map(|(k, _)| k), Some("a".into()));
+		assert_eq!(into_iter.len(), 1);
+		assert_eq!(into_iter.next().map(|(k, _)| k), Some("c".into()));
+		assert!(into_iter.next().is_none());
+		Ok(())
+	}
+
+	#[test]
+	fn test_empty() {
+		let outputs = SessionOutputs::new_empty();
+		assert_eq!(outputs.len(), 0);
+		assert_eq!(outputs.iter().count(), 0);
+		assert!(catch_unwind(AssertUnwindSafe(|| outputs[0].ptr())).is_err());
+		assert!(catch_unwind(AssertUnwindSafe(|| outputs[String::from("a")].ptr())).is_err());
+	}
+
+	#[test]
+	#[should_panic = "output name cannot be empty"]
+	fn test_empty_key() {
+		let outputs = SessionOutputs::new_empty();
+		outputs.contains_key("");
 	}
 }

@@ -4,20 +4,19 @@ use image::{ImageBuffer, Luma, Pixel, imageops::FilterType};
 use ort::{
 	inputs,
 	session::{Session, builder::GraphOptimizationLevel},
-	util::ArrayExt,
 	value::TensorRef
 };
+use ort_test_util::{download_model, softmax};
 
 #[test]
 fn mnist_5() -> ort::Result<()> {
 	const IMAGE_TO_LOAD: &str = "mnist_5.jpg";
 
-	ort::set_api(ort_tract::api());
+	unsafe { ort::set_api(ort_tract::api()) };
 
-	let env = ort::init().build()?;
-	let mut session = Session::builder(&env)?
+	let session = Session::builder()?
 		.with_optimization_level(GraphOptimizationLevel::Level3)?
-		.commit_from_url("https://cdn.pyke.io/0/pyke:ort-rs/example-models@0.0.0/mnist.onnx")
+		.commit_from_file(download_model("https://cdn.pyke.io/0/pyke:ort-rs/example-models@0.0.0/mnist.onnx")?)
 		.expect("Could not download model from file");
 
 	// Load image and resize to model's shape, converting to RGB format
@@ -46,9 +45,7 @@ fn mnist_5() -> ort::Result<()> {
 	// Perform the inference
 	let outputs = session.run(inputs![TensorRef::from_array_view(&array)?])?;
 
-	let mut probabilities: Vec<(usize, f32)> = outputs[0]
-		.try_extract_array()?
-		.softmax(ndarray::Axis(1))
+	let mut probabilities: Vec<(usize, f32)> = softmax(outputs[0].try_extract_array()?, ndarray::Axis(1))
 		.iter()
 		.copied()
 		.enumerate()

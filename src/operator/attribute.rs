@@ -5,11 +5,11 @@ use core::{
 };
 
 use crate::{
-	AsPointer, Error, Result,
+	AsPointer, Error, ErrorCode, Result,
 	memory::Allocator,
 	ortsys,
 	util::{with_cstr, with_cstr_ptr_array},
-	value::{DowncastableTarget, DynValue, ValueRef}
+	value::{DefiniteTensorValueTypeMarker, DowncastableTarget, DynValue, Value}
 };
 
 #[derive(Debug)]
@@ -35,14 +35,14 @@ impl Drop for Attribute {
 
 impl AsPointer for Attribute {
 	type Sys = ort_sys::OrtOpAttr;
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.0.as_ptr()
 	}
+	private_impl!();
 }
 
 #[diagnostic::on_unimplemented(message = "`{Self}` is not a supported operator attribute")]
-pub trait FromKernelContext<'s> {
+pub trait FromKernelContext {
 	/// Reads the value of the attribute from an [`ort_sys::OrtKernelInfo`] given its C name.
 	#[doc(hidden)]
 	unsafe fn from_info(info: *mut ort_sys::OrtKernelInfo, name: *const ort_sys::c_char) -> Result<Self>
@@ -76,7 +76,7 @@ pub trait ToAttribute {
 	private_trait!();
 }
 
-impl FromKernelContext<'_> for f32 {
+impl FromKernelContext for f32 {
 	unsafe fn from_info(info: *mut ort_sys::OrtKernelInfo, name: *const ort_sys::c_char) -> Result<Self>
 	where
 		Self: Sized
@@ -129,7 +129,7 @@ impl ToAttribute for f32 {
 	private_impl!();
 }
 
-impl FromKernelContext<'_> for i64 {
+impl FromKernelContext for i64 {
 	unsafe fn from_info(info: *mut ort_sys::OrtKernelInfo, name: *const ort_sys::c_char) -> Result<Self>
 	where
 		Self: Sized
@@ -182,7 +182,7 @@ impl ToAttribute for i64 {
 	private_impl!();
 }
 
-impl FromKernelContext<'_> for String {
+impl FromKernelContext for String {
 	unsafe fn from_info(info: *mut ort_sys::OrtKernelInfo, name: *const ort_sys::c_char) -> Result<Self>
 	where
 		Self: Sized
@@ -242,7 +242,7 @@ impl ToAttribute for String {
 	private_impl!();
 }
 
-impl FromKernelContext<'_> for Vec<f32> {
+impl FromKernelContext for Vec<f32> {
 	unsafe fn from_info(info: *mut ort_sys::OrtKernelInfo, name: *const ort_sys::c_char) -> Result<Self>
 	where
 		Self: Sized
@@ -309,7 +309,7 @@ impl ToAttribute for Vec<f32> {
 	private_impl!();
 }
 
-impl FromKernelContext<'_> for Vec<i64> {
+impl FromKernelContext for Vec<i64> {
 	unsafe fn from_info(info: *mut ort_sys::OrtKernelInfo, name: *const ort_sys::c_char) -> Result<Self>
 	where
 		Self: Sized
@@ -448,7 +448,7 @@ impl ToAttribute for Vec<&str> {
 
 #[cfg(feature = "api-25")]
 #[cfg_attr(docsrs, doc(cfg(feature = "api-25")))]
-impl FromKernelContext<'_> for Vec<String> {
+impl FromKernelContext for Vec<String> {
 	unsafe fn from_info(info: *mut ort_sys::OrtKernelInfo, name: *const ort_sys::c_char) -> Result<Self>
 	where
 		Self: Sized
@@ -479,19 +479,38 @@ impl FromKernelContext<'_> for Vec<String> {
 	private_impl!();
 }
 
-impl<'s, T: DowncastableTarget> FromKernelContext<'s> for ValueRef<'s, T> {
+impl FromOpAttr for Vec<String> {
+	fn attr_type() -> ort_sys::OrtOpAttrType {
+		ort_sys::OrtOpAttrType::ORT_OP_ATTR_STRINGS
+	}
+
+	unsafe fn from_op_attr(attr: *const ort_sys::OrtOpAttr, mut len: usize) -> Result<Self>
+	where
+		Self: Sized
+	{
+		let mut buf = vec![0_u8; len];
+		ortsys![unsafe ReadOpAttr(attr, ort_sys::OrtOpAttrType::ORT_OP_ATTR_STRINGS, buf.as_mut_ptr().cast(), len, &mut len)?];
+		debug_assert_eq!(buf.len(), len, "string array attribute is smaller/larger than expected");
+		buf.split(|b| *b == 0)
+			.filter(|s| !s.is_empty())
+			.map(|s| String::from_utf8(s.to_vec()).map_err(|_| Error::new_with_code(ErrorCode::RuntimeException, "invalid UTF-8")))
+			.collect::<Result<_>>()
+	}
+
+	private_impl!();
+}
+
+impl<T: DowncastableTarget + DefiniteTensorValueTypeMarker> FromKernelContext for Value<T> {
 	unsafe fn from_info(info: *mut ort_sys::OrtKernelInfo, name: *const ort_sys::c_char) -> Result<Self>
 	where
 		Self: Sized
 	{
-		// TODO: This should probably be customizable - docs say the allocator is required for "internal tensor state",
-		// but it's not clear if this also includes tensor data (and thus it should instead be allocated on an
-		// appropriate device).
+		// probably no need to make this customizable, it must be CPU-accessible anyway
 		let allocator = Allocator::default();
 
 		let mut value_ptr: *mut ort_sys::OrtValue = ptr::null_mut();
 		ortsys![unsafe KernelInfoGetAttribute_tensor(info, name, allocator.ptr().cast_mut(), &mut value_ptr)?; nonNull(value_ptr)];
-		unsafe { ValueRef::new(DynValue::from_ptr(value_ptr, Some(&allocator))) }.downcast()
+		unsafe { DynValue::from_ptr(value_ptr, Some(&allocator)) }.downcast()
 	}
 
 	private_impl!();
@@ -512,10 +531,43 @@ mod tests {
 	}
 
 	#[test]
-	fn test_string_attribute() -> Result<()> {
-		let _env = crate::test_util::test_env();
-		let attr = Attribute::new("mode", "linear".to_string())?;
-		assert_eq!(read::<String>(&attr)?, "linear");
+	fn test_scalar_attributes() -> Result<()> {
+		assert_eq!(read::<f32>(&Attribute::new("alpha", 0.25_f32)?)?, 0.25);
+		assert_eq!(read::<i64>(&Attribute::new("axis", -3_i64)?)?, -3);
+		assert_eq!(read::<String>(&Attribute::new("mode", "linear".to_string())?)?, "linear");
+		assert_eq!(read::<String>(&Attribute::new("empty", String::new())?)?, "");
 		Ok(())
+	}
+
+	#[test]
+	fn test_array_attributes() -> Result<()> {
+		assert_eq!(read::<Vec<f32>>(&Attribute::new("scales", vec![1.0_f32, 2.0, 0.5])?)?, [1.0, 2.0, 0.5]);
+		assert_eq!(read::<Vec<f32>>(&Attribute::new("scales", [4.0_f32].as_slice())?)?, [4.0]);
+		assert_eq!(read::<Vec<i64>>(&Attribute::new("pads", vec![0_i64, 1, 2, 3])?)?, [0, 1, 2, 3]);
+		assert_eq!(read::<Vec<i64>>(&Attribute::new("pads", [-1_i64, i64::MAX].as_slice())?)?, [-1, i64::MAX]);
+		Ok(())
+	}
+
+	#[test]
+	fn test_string_array_attributes() -> Result<()> {
+		let expected = ["a", "bc", "def"];
+		let owned: Vec<String> = expected.iter().map(|s| s.to_string()).collect();
+		assert_eq!(read::<Vec<String>>(&Attribute::new("strings", owned.clone())?)?, expected);
+		assert_eq!(read::<Vec<String>>(&Attribute::new("strings", owned.as_slice())?)?, expected);
+		assert_eq!(read::<Vec<String>>(&Attribute::new("strings", expected.to_vec())?)?, expected);
+		assert_eq!(read::<Vec<String>>(&Attribute::new("strings", expected.as_slice())?)?, expected);
+		Ok(())
+	}
+
+	#[test]
+	fn test_wrong_attribute_type() -> Result<()> {
+		let attr = Attribute::new("axis", 1_i64)?;
+		assert!(unsafe { f32::from_op_attr(attr.0.as_ptr(), size_of::<f32>()) }.is_err());
+		Ok(())
+	}
+
+	#[test]
+	fn test_attribute_name_with_nul() {
+		assert!(Attribute::new("a\0b", 1_i64).is_err());
 	}
 }

@@ -19,13 +19,15 @@ impl<'b> EditableSession<'b> {
 		// later.
 		let prepacked_weights = builder.prepacked_weights.clone();
 		Ok(Self {
-			session: builder.commit_finalize(session)?,
+			session: builder.commit_finalize(session, false)?,
 			builder,
 			prepacked_weights
 		})
 	}
 
 	pub fn apply_model(&mut self, model: &Model) -> Result<()> {
+		model.ensure_has_graph()?;
+
 		ortsys![@editor:
 			unsafe ApplyModelToModelEditorSession(
 				self.session.ptr_mut(),
@@ -36,22 +38,28 @@ impl<'b> EditableSession<'b> {
 	}
 
 	pub fn into_session(mut self) -> Result<Session> {
-		ortsys![@editor:
-			unsafe FinalizeModelEditorSession(
-				self.session.ptr_mut(),
-				self.builder.ptr(),
-				self.prepacked_weights.as_ref().map(|p| p.ptr()).unwrap_or_else(ptr::null)
-			)?
-		];
+		{
+			let _guard = self.builder.lock_operator_registration();
+			ortsys![@editor:
+				unsafe FinalizeModelEditorSession(
+					self.session.ptr_mut(),
+					self.builder.ptr(),
+					self.prepacked_weights.as_ref().map(|p| p.ptr()).unwrap_or_else(ptr::null)
+				)?
+			];
+		}
 
+		let session_ptr = self.session.inner.session_ptr;
+		let Some(inner) = Arc::get_mut(&mut self.session.inner) else {
+			return Err(Error::new("Expected to have exclusive access to session inner"));
+		};
+
+		inner.initialized = true;
 		if let Some(prepacked_weights) = self.prepacked_weights {
-			let Some(inner) = Arc::get_mut(&mut self.session.inner) else {
-				return Err(Error::new("Expected to have exclusive access to session inner"));
-			};
-
 			// add to extras so it outlives the session
 			inner._extras.push(prepacked_weights.inner);
 		}
+		(self.session.inputs, self.session.outputs) = SessionBuilder::session_outlets(session_ptr)?;
 
 		Ok(self.session)
 	}

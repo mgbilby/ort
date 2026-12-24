@@ -8,9 +8,7 @@ use alloc::{
 use core::ops::{Deref, DerefMut};
 
 use crate::{
-	Error, OnceLock, Result,
-	environment::Environment,
-	ep,
+	Error, OnceLock, Result, ep,
 	memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType},
 	session::{IoBinding, NoSelectedOutputs, RunOptions, Session, builder::GraphOptimizationLevel},
 	util::{MiniMap, Mutex, MutexGuard},
@@ -33,7 +31,7 @@ struct IdentitySession {
 
 /// A simple graph in `.ort` format with a single `Identity` node between the input & output.
 static IDENTITY_MODEL: &[u8] = include_bytes!("./identity.ort");
-static SESSIONS: OnceLock<Mutex<MiniMap<IdentitySessionKey, IdentitySession>>> = OnceLock::new();
+static SESSIONS: OnceLock<Mutex<MiniMap<IdentitySessionKey, IdentitySession, 2>>> = OnceLock::new();
 /// `RunOptions` with [`RunOptions::disable_device_sync`], shared across `to_async()` calls to reduce allocations.
 static ASYNC_RUN_OPTIONS: OnceLock<RunOptions<NoSelectedOutputs>> = OnceLock::new();
 
@@ -98,12 +96,11 @@ impl<Type: DefiniteTensorValueTypeMarker + ?Sized> Value<Type> {
 	/// ```
 	/// # use ort::{memory::{Allocator, AllocatorType, AllocationDevice, MemoryInfo, MemoryType}, session::Session, value::Tensor};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
 	/// # if false {
-	/// # let session = Session::builder(&env)?.commit_from_file("tests/data/upsample.onnx")?;
+	/// # let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 	/// let cuda_allocator = Allocator::new(
 	/// 	&session,
-	/// 	MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?
+	/// 	&MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?
 	/// )?;
 	/// let cuda_tensor = Tensor::<f32>::new(&cuda_allocator, [1_usize, 3, 224, 224])?;
 	/// # }
@@ -126,7 +123,7 @@ impl<Type: DefiniteTensorValueTypeMarker + ?Sized> Value<Type> {
 			let identity_session = &mut *identity_session;
 			identity_session
 				.session
-				.run_binding(&identity_session.binding)?
+				.run_binding_inner(&identity_session.binding, None, false)?
 				.remove("output")
 				.expect("identity model should have single output")
 		};
@@ -142,7 +139,6 @@ impl<Type: DefiniteTensorValueTypeMarker + ?Sized> Value<Type> {
 	/// ```
 	/// # use ort::{memory::{Allocator, AllocatorType, AllocationDevice, MemoryInfo, MemoryType}, session::Session, value::Tensor};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
 	/// # let tensor = Tensor::<f32>::new(&Allocator::default(), [1_usize, 3, 224, 224])?;
 	/// # if false {
 	/// let cuda_tensor = tensor.to_async(AllocationDevice::CUDA, 0)?;
@@ -166,7 +162,7 @@ impl<Type: DefiniteTensorValueTypeMarker + ?Sized> Value<Type> {
 			let identity_session = &mut *identity_session;
 			identity_session
 				.session
-				.run_binding_with_options(&identity_session.binding, options)?
+				.run_binding_inner(&identity_session.binding, Some(options), false)?
 				.remove("output")
 				.expect("identity model should have single output")
 		};
@@ -179,12 +175,11 @@ impl<Type: DefiniteTensorValueTypeMarker + ?Sized> Value<Type> {
 	/// ```
 	/// # use ort::{memory::{Allocator, AllocatorType, AllocationDevice, MemoryInfo, MemoryType}, session::Session, value::Tensor};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
 	/// # if false {
-	/// # let session = Session::builder(&env)?.commit_from_file("tests/data/upsample.onnx")?;
+	/// # let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 	/// let cuda_allocator = Allocator::new(
 	/// 	&session,
-	/// 	MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?
+	/// 	&MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?
 	/// )?;
 	/// let cuda_tensor = Tensor::<f32>::new(&cuda_allocator, [1_usize, 3, 224, 224])?;
 	/// # }
@@ -210,7 +205,7 @@ impl<Type: DefiniteTensorValueTypeMarker + ?Sized> Value<Type> {
 		unsafe { identity_session.binding.bind_output_inner("output", target_inner) }?;
 		{
 			let identity_session = &mut *identity_session;
-			identity_session.session.run_binding(&identity_session.binding)?;
+			identity_session.session.run_binding_inner(&identity_session.binding, None, false)?;
 		}
 
 		Ok(())
@@ -224,13 +219,12 @@ impl<Type: DefiniteTensorValueTypeMarker + ?Sized> Value<Type> {
 	/// ```
 	/// # use ort::{memory::{Allocator, AllocatorType, AllocationDevice, MemoryInfo, MemoryType}, session::Session, value::Tensor};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
 	/// let cpu_tensor = Tensor::<f32>::new(&Allocator::default(), [1_usize, 3, 224, 224])?;;
 	/// # if false {
-	/// # let session = Session::builder(&env)?.commit_from_file("tests/data/upsample.onnx")?;
+	/// # let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 	/// let cuda_allocator = Allocator::new(
 	/// 	&session,
-	/// 	MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?
+	/// 	&MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?
 	/// )?;
 	/// let mut cuda_tensor = Tensor::<f32>::new(&cuda_allocator, [1_usize, 3, 224, 224])?;
 	/// # }
@@ -260,7 +254,9 @@ impl<Type: DefiniteTensorValueTypeMarker + ?Sized> Value<Type> {
 		unsafe { identity_session.binding.bind_output_inner("output", target_inner) }?;
 		{
 			let identity_session = &mut *identity_session;
-			identity_session.session.run_binding_with_options(&identity_session.binding, options)?;
+			identity_session
+				.session
+				.run_binding_inner(&identity_session.binding, Some(options), false)?;
 		}
 
 		Ok(())
@@ -274,7 +270,6 @@ impl<Type: DefiniteTensorValueTypeMarker + ?Sized> Clone for Value<Type> {
 	/// ```
 	/// # use ort::{value::Tensor, AsPointer};
 	/// # fn main() -> ort::Result<()> {
-	/// # let _env = ort::test_util::test_env().clone();
 	/// let array = vec![1_i64, 2, 3, 4, 5];
 	/// let tensor = Tensor::from_array(([array.len()], array.into_boxed_slice()))?;
 	///
@@ -300,7 +295,7 @@ impl<Type: DefiniteTensorValueTypeMarker + ?Sized> Clone for Value<Type> {
 struct IdentitySessionHandle<'s> {
 	inner: &'static mut IdentitySession,
 	_src: DynTensorRef<'s>,
-	_guard: MutexGuard<'static, MiniMap<IdentitySessionKey, IdentitySession>>
+	_guard: MutexGuard<'static, MiniMap<IdentitySessionKey, IdentitySession, 2>>
 }
 
 impl<'s> IdentitySessionHandle<'s> {
@@ -324,15 +319,14 @@ impl<'s> IdentitySessionHandle<'s> {
 				model_bytes[604] = tensor_type as u8;
 
 				let (source_ep, target_ep) = (
-					// We enable `.error_on_failure()` here since `IoBinding::bind_output_to_device` will silently fall back to binding to CPU if the target
-					// device doesn't have an EP registered.
+					// We enable `.error_on_failure()` here since `IoBinding::bind_output_to_device` will silently fall
+					// back to binding to CPU if the target device doesn't have an EP registered.
 					ep_for_device(&src_memory_info.allocation_device(), src_memory_info.device_id())?.error_on_failure(),
 					ep_for_device(target_device, target_device_id)?.error_on_failure()
 				);
 
-				let env = Environment::current().ok_or_else(|| Error::new("an environment must be active to copy tensors"))?;
-
-				let mut builder = Session::builder(&env)?
+				let mut builder = Session::builder()?;
+				builder
 					.with_optimization_level(GraphOptimizationLevel::Level3)?
 					// since these sessions are persistent for the lifetime of the program, keep them as lean as possible
 					// by disabling threading & memory optimizations (there's only 1 operation in the graph anyway)
@@ -344,9 +338,9 @@ impl<'s> IdentitySessionHandle<'s> {
 					.with_no_environment_execution_providers()?;
 				// Avoid registering the same EP twice, since that's an error.
 				if source_ep.name() != target_ep.name() {
-					builder = builder.with_execution_providers([source_ep, target_ep])?;
+					builder.with_execution_providers([source_ep, target_ep])?;
 				} else {
-					builder = builder.with_execution_providers([source_ep])?;
+					builder.with_execution_providers([source_ep])?;
 				}
 
 				let session = builder.commit_from_memory(&model_bytes)?;
@@ -356,7 +350,7 @@ impl<'s> IdentitySessionHandle<'s> {
 			}
 		};
 
-		identity_session.binding.bind_input("input", &src)?;
+		unsafe { identity_session.binding.bind_input_inner("input", &src.inner)? };
 
 		Ok(Self {
 			inner: unsafe { core::mem::transmute::<&mut IdentitySession, &'static mut IdentitySession>(identity_session) },
@@ -389,14 +383,13 @@ impl Drop for IdentitySessionHandle<'_> {
 #[cfg(test)]
 mod tests {
 	use crate::{
+		Result,
 		memory::{AllocationDevice, Allocator},
-		test_util::test_env,
 		value::Tensor
 	};
 
 	#[test]
-	fn test_clone_tensor() -> crate::Result<()> {
-		let _env = test_env();
+	fn test_clone_tensor() -> Result<()> {
 		let tensor = Tensor::<f32>::from_array(([1, 5], vec![2.167892, 333., 1.0, -0.0, f32::EPSILON]))?;
 		let clone = tensor.clone();
 		assert_eq!(tensor.extract_tensor(), clone.extract_tensor());
@@ -404,8 +397,7 @@ mod tests {
 	}
 
 	#[test]
-	fn test_tensor_to_cpu() -> crate::Result<()> {
-		let _env = test_env();
+	fn test_tensor_to_cpu() -> Result<()> {
 		let tensor = Tensor::<f32>::from_array(([1, 5], vec![2.167892, 333., 1.0, -0.0, f32::EPSILON]))?;
 
 		let tensor2 = tensor.to_async(AllocationDevice::CPU, 0)?;
@@ -416,8 +408,16 @@ mod tests {
 	}
 
 	#[test]
-	fn test_bad_copy_into() -> crate::Result<()> {
-		let _env = test_env();
+	fn test_tensor_to_unsupported_device() -> Result<()> {
+		let tensor = Tensor::<f32>::from_array(([2], vec![1.0, 2.0]))?;
+		let err = tensor.to(AllocationDevice::new("NotARealDevice"), 0).expect_err("its not a real device!");
+		assert!(err.message().contains("NotARealDevice"), "{err}");
+		assert!(tensor.to_async(AllocationDevice::new("NotARealDevice"), 0).is_err());
+		Ok(())
+	}
+
+	#[test]
+	fn test_bad_copy_into() -> Result<()> {
 		let tensor = Tensor::<f32>::from_array(([1, 5], vec![2.167892, 333., 1.0, -0.0, f32::EPSILON]))?;
 
 		let mut target_bad_shape = Tensor::<f32>::new(&Allocator::default(), [3i64])?;
@@ -431,8 +431,7 @@ mod tests {
 
 	#[test]
 	#[cfg(feature = "cuda")]
-	fn test_copy_cuda() -> crate::Result<()> {
-		let _env = test_env();
+	fn test_copy_cuda() -> Result<()> {
 		let tensor = Tensor::<f32>::from_array(([1, 5], vec![2.167892, 333., 1.0, -0.0, f32::EPSILON]))?;
 
 		let cuda_tensor = tensor.to(AllocationDevice::CUDA, 0)?;
@@ -450,8 +449,7 @@ mod tests {
 
 	#[test]
 	#[cfg(feature = "cuda")]
-	fn test_copy_cuda_async() -> crate::Result<()> {
-		let _env = test_env();
+	fn test_copy_cuda_async() -> Result<()> {
 		let tensor = Tensor::<f32>::from_array(([1, 5], vec![2.167892, 333., 1.0, -0.0, f32::EPSILON]))?;
 
 		let cuda_tensor = tensor.to_async(AllocationDevice::CUDA, 0)?;
@@ -462,19 +460,42 @@ mod tests {
 	}
 
 	#[test]
+	fn test_copy_into_cpu() -> Result<()> {
+		let tensor = Tensor::<f32>::from_array(([2, 2], vec![1.0, 2.0, 3.0, 4.0]))?;
+
+		let mut target = Tensor::<f32>::new(&Allocator::default(), [2_usize, 2])?;
+		tensor.copy_into(&mut target)?;
+		assert_eq!(target.extract_tensor().1, [1.0, 2.0, 3.0, 4.0]);
+
+		let tensor = Tensor::<f32>::from_array(([2, 2], vec![5.0, 6.0, 7.0, 8.0]))?;
+		tensor.copy_into(target.view_mut())?;
+		assert_eq!(target.extract_tensor().1, [5.0, 6.0, 7.0, 8.0]);
+		let tensor = Tensor::<f32>::from_array(([2, 2], vec![9.0, 10.0, 11.0, 12.0]))?;
+		tensor.copy_into(target.clone())?;
+
+		let mut target = Tensor::<f32>::new(&Allocator::default(), [2_usize, 2])?;
+		tensor.copy_into_async(&mut target)?;
+		assert_eq!(target.extract_tensor().1, [9.0, 10.0, 11.0, 12.0]);
+
+		let mut target_bad_shape = Tensor::<f32>::new(&Allocator::default(), [4_usize])?;
+		assert!(tensor.copy_into_async(&mut target_bad_shape).is_err());
+		Ok(())
+	}
+
+	#[test]
 	#[cfg(feature = "cuda")]
-	fn test_copy_into_cuda() -> crate::Result<()> {
+	fn test_copy_into_cuda() -> Result<()> {
 		use crate::{
 			ep,
 			memory::{AllocatorType, MemoryInfo, MemoryType},
 			session::Session
 		};
 
-		let dummy_session = Session::builder(test_env())?
+		let dummy_session = Session::builder()?
 			.with_execution_providers([ep::CUDA::default().build()])?
 			.commit_from_file("tests/data/upsample.ort")?;
 
-		let allocator = Allocator::new(&dummy_session, MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?)?;
+		let allocator = Allocator::new(&dummy_session, &MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?)?;
 		let tensor = Tensor::<f32>::from_array(([1, 5], vec![2.167892, 333., 1.0, -0.0, f32::EPSILON]))?;
 		let mut cuda_tensor = Tensor::<f32>::new(&allocator, [1_i64, 5])?;
 
@@ -487,18 +508,18 @@ mod tests {
 
 	#[test]
 	#[cfg(feature = "cuda")]
-	fn test_copy_into_async_cuda() -> crate::Result<()> {
+	fn test_copy_into_async_cuda() -> Result<()> {
 		use crate::{
 			ep,
 			memory::{AllocatorType, MemoryInfo, MemoryType},
 			session::Session
 		};
 
-		let dummy_session = Session::builder(test_env())?
+		let dummy_session = Session::builder()?
 			.with_execution_providers([ep::CUDA::default().build()])?
 			.commit_from_file("tests/data/upsample.ort")?;
 
-		let allocator = Allocator::new(&dummy_session, MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?)?;
+		let allocator = Allocator::new(&dummy_session, &MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?)?;
 		let tensor = Tensor::<f32>::from_array(([1, 5], vec![2.167892, 333., 1.0, -0.0, f32::EPSILON]))?;
 		let mut cuda_tensor = Tensor::<f32>::new(&allocator, [1_i64, 5])?;
 

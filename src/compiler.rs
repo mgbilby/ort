@@ -22,20 +22,20 @@
 //! # use std::path::PathBuf;
 //! # use ort::{compiler::ModelCompiler, session::Session, ep};
 //! # fn main() -> ort::Result<()> {
-//! # let env = ort::test_util::test_env().clone();
-//! let mut session_options = Session::builder(&env)?.with_execution_providers([
+//! let mut builder = Session::builder()?;
+//! builder.with_execution_providers([
 //! 	# #[cfg(feature = "coreml")]
 //! 	ep::CoreML::default().with_model_format(ep::coreml::ModelFormat::MLProgram).build()
 //! ])?;
 //!
 //! let compiled_path = PathBuf::from("model-coreml.compiled.onnx");
 //! if !compiled_path.exists() {
-//! 	ModelCompiler::new(session_options.clone())?
+//! 	ModelCompiler::new(builder.clone())?
 //! 		.with_model_from_file("model.onnx")?
 //! 		.compile_to_file(&compiled_path)?;
 //! }
 //!
-//! let session = session_options.commit_from_file(&compiled_path)?;
+//! let session = builder.commit_from_file(&compiled_path)?;
 //! # Ok(())
 //! # }
 //! ```
@@ -88,7 +88,9 @@ pub struct ModelCompiler<'i> {
 }
 
 impl<'i> ModelCompiler<'i> {
-	pub fn new(options: SessionBuilder) -> Result<Self> {
+	pub fn new(mut options: SessionBuilder) -> Result<Self> {
+		options.pre_commit()?; // get env EPs now
+
 		let mut ptr = ptr::null_mut();
 		ortsys![@compile:
 			unsafe CreateModelCompilationOptionsFromSessionOptions(
@@ -174,6 +176,7 @@ impl<'i> ModelCompiler<'i> {
 				model_path.as_ptr()
 			)?
 		];
+		let _guard = self.session_options.lock_operator_registration();
 		ortsys![@compile: unsafe CompileModel(self.session_options.environment.ptr(), self.ptr.as_ptr())?];
 		Ok(())
 	}
@@ -190,7 +193,8 @@ impl<'i> ModelCompiler<'i> {
 				&mut size
 			)?
 		];
-		ortsys![@compile: unsafe CompileModel(self.session_options.environment.ptr(), self.ptr.as_ptr())?];
+		let _guard = self.session_options.lock_operator_registration();
+		ortsys![@compile: unsafe CompileModel(self.session_options.environment.ptr(), self.ptr.as_ptr())?; nonNull(ptr)];
 		crate::logging::create!(CompiledModel, ptr);
 		Ok(CompiledModel { ptr, size, allocator })
 	}
@@ -201,6 +205,7 @@ impl AsPointer for ModelCompiler<'_> {
 	fn ptr(&self) -> *const Self::Sys {
 		self.ptr.as_ptr()
 	}
+	private_impl!();
 }
 
 impl Drop for ModelCompiler<'_> {
@@ -211,14 +216,17 @@ impl Drop for ModelCompiler<'_> {
 }
 
 pub struct CompiledModel {
-	ptr: *mut c_void,
+	ptr: NonNull<c_void>,
 	size: usize,
 	allocator: Allocator
 }
 
+unsafe impl Send for CompiledModel {}
+unsafe impl Sync for CompiledModel {}
+
 impl CompiledModel {
 	pub fn as_slice(&self) -> &[u8] {
-		unsafe { core::slice::from_raw_parts(self.ptr.cast(), self.size) }
+		unsafe { core::slice::from_raw_parts(self.ptr.as_ptr().cast(), self.size) }
 	}
 }
 
@@ -231,28 +239,67 @@ impl Deref for CompiledModel {
 
 impl Drop for CompiledModel {
 	fn drop(&mut self) {
-		unsafe { self.allocator.free(self.ptr) };
+		unsafe { self.allocator.free(self.ptr.as_ptr()) };
 		crate::logging::drop!(CompiledModel, self.ptr);
 	}
 }
 
 #[cfg(test)]
 mod tests {
+	use std::{env, fs, process};
+
 	use crate::{
 		compiler::ModelCompiler,
 		session::builder::{AutoDevicePolicy, SessionBuilder},
-		test_util::test_env
+		value::Tensor
 	};
 
 	#[test]
 	fn test_compile_in_memory() -> crate::Result<()> {
-		let compiled_model = ModelCompiler::new(SessionBuilder::new(test_env())?.with_auto_device(AutoDevicePolicy::PreferCPU)?)?
+		let compiled_model = ModelCompiler::new(SessionBuilder::new()?)?
 			.with_embed_ep_context()?
 			.with_model_from_file("tests/data/upsample.onnx")?
 			.compile_to_buffer()?;
 
-		let _model = SessionBuilder::new(test_env())?.commit_from_memory(&compiled_model)?;
+		let _model = SessionBuilder::new()?.commit_from_memory(&compiled_model)?;
 
+		Ok(())
+	}
+
+	#[test]
+	fn test_compile_from_memory_to_file() -> crate::Result<()> {
+		let dir = env::temp_dir().join(format!("ort-compile-{}", process::id()));
+		fs::create_dir_all(&dir).expect("failed to create output directory");
+		let output = dir.join("compiled.onnx");
+
+		let model = fs::read("tests/data/mul_add.onnx").expect("failed to read model");
+		let result = ModelCompiler::new({
+			let mut builder = SessionBuilder::new()?;
+			builder.with_auto_device(AutoDevicePolicy::PreferCPU)?;
+			builder
+		})?
+		.with_model_from_memory(&model)?
+		// onnxruntime requires this path to be relative (to the compiled model)
+		.with_external_initializers(0, "weights.bin")?
+		.compile_to_file(&output)
+		.and_then(|()| {
+			let session = SessionBuilder::new()?.commit_from_file(&output)?;
+			let x = Tensor::<f32>::from_array(([1_usize, 3], vec![1.0, 2.0, 3.0]))?;
+			let outputs = session.run(crate::inputs![&x])?;
+			assert_eq!(outputs["y"].try_extract_tensor::<f32>()?.1, [2.0, 4.0, 6.0]);
+			Ok(())
+		});
+		let _ = fs::remove_dir_all(&dir);
+		result
+	}
+
+	#[test]
+	fn test_compile_invalid_model() -> crate::Result<()> {
+		let compiler = ModelCompiler::new(SessionBuilder::new()?)?.with_model_from_memory(b"not a model")?;
+		assert!(compiler.compile_to_buffer().is_err());
+
+		let compiler = ModelCompiler::new(SessionBuilder::new()?)?.with_model_from_file("tests/data/does_not_exist.onnx")?;
+		assert!(compiler.compile_to_buffer().is_err());
 		Ok(())
 	}
 }

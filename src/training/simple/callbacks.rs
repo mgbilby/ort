@@ -1,3 +1,4 @@
+use core::ops::{Deref, DerefMut};
 use std::path::Path;
 
 use super::TrainingArguments;
@@ -21,9 +22,7 @@ pub struct TrainerState {
 }
 
 impl TrainerState {
-	pub(crate) fn new<I: Into<SessionInputs<'static, 'static, NI>>, L: Into<SessionInputs<'static, 'static, NL>>, const NI: usize, const NL: usize>(
-		args: &TrainingArguments<I, L, NI, NL>
-	) -> Self {
+	pub(crate) fn new<I: Into<SessionInputs<'static, 'static, N>>, const N: usize>(args: &TrainingArguments<I, N>) -> Self {
 		Self {
 			epoch: None,
 			global_step: 0,
@@ -40,11 +39,11 @@ impl TrainerState {
 pub struct TrainerControl<'t> {
 	pub(crate) halt: bool,
 	pub(crate) lr: Option<f32>,
-	trainer: &'t Trainer
+	trainer: &'t mut Trainer
 }
 
 impl<'t> TrainerControl<'t> {
-	pub(crate) fn new(trainer: &'t Trainer) -> Self {
+	pub(crate) fn new(trainer: &'t mut Trainer) -> Self {
 		Self { halt: false, trainer, lr: None }
 	}
 
@@ -65,12 +64,16 @@ impl<'t> TrainerControl<'t> {
 		self.trainer.export(out_path, output_names)
 	}
 
-	pub fn optimizer(&self) -> Optimizer<'_> {
+	pub fn optimizer(&mut self) -> Optimizer<'_> {
 		self.trainer.optimizer()
 	}
 
-	pub fn checkpoint(&self) -> &Checkpoint {
+	pub fn checkpoint(&self) -> impl Deref<Target = Checkpoint> {
 		self.trainer.checkpoint()
+	}
+
+	pub fn checkpoint_mut(&mut self) -> impl DerefMut<Target = Checkpoint> {
+		self.trainer.checkpoint_mut()
 	}
 }
 

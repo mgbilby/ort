@@ -1,6 +1,6 @@
 //! Types for managing memory & device allocations.
 
-use alloc::{borrow::Cow, ffi::CString, sync::Arc};
+use alloc::{borrow::Cow, ffi::CString, format, sync::Arc};
 use core::{
 	ffi::{CStr, c_char, c_int, c_void},
 	hash::{Hash, Hasher},
@@ -10,7 +10,13 @@ use core::{
 	str::{self, FromStr}
 };
 
-use crate::{AsPointer, error::Result, ortsys, session::Session};
+use crate::{
+	AsPointer, Error, ErrorCode,
+	error::Result,
+	ortsys,
+	session::{Session, SharedSessionInner},
+	util::c_enum
+};
 
 /// A device allocator used to manage the allocation of [`Value`]s.
 ///
@@ -20,11 +26,10 @@ use crate::{AsPointer, error::Result, ortsys, session::Session};
 /// ```no_run
 /// # use ort::{memory::{Allocator, MemoryInfo, MemoryType, AllocationDevice, AllocatorType}, session::Session, value::Tensor};
 /// # fn main() -> ort::Result<()> {
-/// # let env = ort::test_util::test_env().clone();
-/// # let session = Session::builder(&env)?.commit_from_file("tests/data/upsample.onnx")?;
+/// # let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 /// let allocator = Allocator::new(
 /// 	&session,
-/// 	MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?
+/// 	&MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?
 /// )?;
 ///
 /// let mut tensor = Tensor::<f32>::new(&allocator, [1_usize, 3, 224, 224])?;
@@ -50,11 +55,10 @@ use crate::{AsPointer, error::Result, ortsys, session::Session};
 /// ```no_run
 /// # use ort::{memory::{Allocator, MemoryInfo, MemoryType, AllocationDevice, AllocatorType}, session::Session, value::Tensor};
 /// # fn main() -> ort::Result<()> {
-/// # let env = ort::test_util::test_env().clone();
-/// # let session = Session::builder(&env)?.commit_from_file("tests/data/upsample.onnx")?;
+/// # let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 /// let allocator = Allocator::new(
 /// 	&session,
-/// 	MemoryInfo::new(AllocationDevice::CUDA_PINNED, 0, AllocatorType::Device, MemoryType::CPUInput)?
+/// 	&MemoryInfo::new(AllocationDevice::CUDA_PINNED, 0, AllocatorType::Device, MemoryType::CPUInput)?
 /// )?;
 ///
 /// // Create a tensor with our pinned allocator.
@@ -69,7 +73,6 @@ use crate::{AsPointer, error::Result, ortsys, session::Session};
 #[derive(Debug)]
 pub struct Allocator {
 	ptr: NonNull<ort_sys::OrtAllocator>,
-	info: MemoryInfo<'static>,
 	pub(crate) handle: Arc<AllocatorHandle>
 }
 
@@ -81,7 +84,8 @@ unsafe impl Send for Allocator {}
 #[derive(Debug)]
 pub(crate) struct AllocatorHandle {
 	/// `None` for the default CPU allocator provided by `GetAllocatorWithDefaultOptions`, which must never be released.
-	pub(crate) _drop_ptr: Option<NonNull<ort_sys::OrtAllocator>>
+	pub(crate) _drop_ptr: Option<NonNull<ort_sys::OrtAllocator>>,
+	pub(crate) _session: Option<Arc<SharedSessionInner>>
 }
 
 // The handle is only used to release the allocator.
@@ -98,15 +102,12 @@ impl Drop for AllocatorHandle {
 }
 
 impl Allocator {
-	pub(crate) unsafe fn from_raw(ptr: NonNull<ort_sys::OrtAllocator>, is_default: bool) -> Allocator {
-		let mut memory_info_ptr = ptr::null();
-		ortsys![unsafe AllocatorGetInfo(ptr.as_ptr(), &mut memory_info_ptr).expect("Failed to get memory info"); nonNull(memory_info_ptr)];
-
+	pub(crate) unsafe fn from_raw(ptr: NonNull<ort_sys::OrtAllocator>, session: Option<&Arc<SharedSessionInner>>, is_default: bool) -> Allocator {
 		Allocator {
 			ptr,
-			info: MemoryInfo::from_raw(memory_info_ptr, false),
 			handle: Arc::new(AllocatorHandle {
-				_drop_ptr: (!is_default).then_some(ptr)
+				_drop_ptr: (!is_default).then_some(ptr),
+				_session: session.cloned()
 			})
 		}
 	}
@@ -128,7 +129,13 @@ impl Allocator {
 	/// ```
 	pub fn alloc<T>(&self, len: usize) -> Result<AllocatedBlock<'_>> {
 		let mut ptr = ptr::null_mut();
-		ortsys![unsafe AllocatorAlloc(self.ptr.as_ptr(), (len * mem::size_of::<T>()) as _, &mut ptr)?; nonNull(ptr)];
+		let Some(bytes) = len.checked_mul(mem::size_of::<T>()) else {
+			return Err(Error::new_with_code(
+				ErrorCode::InvalidArgument,
+				format!("a buffer of {len} elements of type {} would overflow memory", core::any::type_name::<T>())
+			));
+		};
+		ortsys![unsafe AllocatorAlloc(self.ptr.as_ptr(), bytes as _, &mut ptr)?; nonNull(ptr)];
 		crate::logging::create!(AllocatedBlock, ptr);
 		Ok(AllocatedBlock { ptr, allocator: self })
 	}
@@ -157,20 +164,32 @@ impl Allocator {
 	}
 
 	/// Returns the [`MemoryInfo`] describing this allocator.
-	pub fn memory_info<'a>(&'a self) -> &'a MemoryInfo<'a> {
-		&self.info
+	pub fn memory_info(&self) -> MemoryInfo<'_> {
+		let mut memory_info_ptr = ptr::null();
+		ortsys![unsafe AllocatorGetInfo(self.ptr.as_ptr(), &mut memory_info_ptr).expect("Failed to get memory info"); nonNull(memory_info_ptr)];
+		MemoryInfo {
+			ptr: memory_info_ptr,
+			should_release: false,
+			_p: PhantomData
+		}
 	}
 
 	/// Creates a new [`Allocator`] for the given session, to allocate memory on the device described in the
 	/// [`MemoryInfo`].
-	pub fn new(session: &Session, memory_info: MemoryInfo<'_>) -> Result<Self> {
+	pub fn new(session: &Session, memory_info: &MemoryInfo<'_>) -> Result<Self> {
+		if !session.inner.initialized {
+			return Err(Error::new("Cannot create an allocator for a session that is still being edited"));
+		}
+
 		let mut ptr: *mut ort_sys::OrtAllocator = ptr::null_mut();
 		ortsys![unsafe CreateAllocator(session.ptr(), memory_info.ptr.as_ptr(), &mut ptr)?; nonNull(ptr)];
 		crate::logging::create!(Allocator, ptr);
 		Ok(Self {
 			ptr,
-			info: memory_info.to_owned(),
-			handle: Arc::new(AllocatorHandle { _drop_ptr: Some(ptr) })
+			handle: Arc::new(AllocatorHandle {
+				_drop_ptr: Some(ptr),
+				_session: Some(Arc::clone(&session.inner))
+			})
 		})
 	}
 }
@@ -188,24 +207,19 @@ impl Default for Allocator {
 				.expect("Failed to get default allocator");
 			nonNull(allocator_ptr)
 		];
-
-		let mut memory_info_ptr = ptr::null();
-		ortsys![unsafe AllocatorGetInfo(allocator_ptr.as_ptr(), &mut memory_info_ptr).expect("Failed to get memory info"); nonNull(memory_info_ptr)];
-
 		Self {
 			ptr: allocator_ptr,
-			info: MemoryInfo::from_raw(memory_info_ptr, false),
-			handle: Arc::new(AllocatorHandle { _drop_ptr: None })
+			handle: Arc::new(AllocatorHandle { _drop_ptr: None, _session: None })
 		}
 	}
 }
 
 impl AsPointer for Allocator {
 	type Sys = ort_sys::OrtAllocator;
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.ptr.as_ptr()
 	}
+	private_impl!();
 }
 
 /// A block of memory allocated by an [`Allocator`].
@@ -259,6 +273,7 @@ pub struct AllocationDevice<'s>(Cow<'s, CStr>);
 
 impl<'s> AllocationDevice<'s> {
 	pub const CPU: AllocationDevice<'static> = AllocationDevice(Cow::Borrowed(c"Cpu"));
+	pub const CPU_ALIGNED_4K: AllocationDevice<'static> = AllocationDevice(Cow::Borrowed(c"CpuAligned4K"));
 	pub const CUDA: AllocationDevice<'static> = AllocationDevice(Cow::Borrowed(c"Cuda"));
 	pub const CUDA_PINNED: AllocationDevice<'static> = AllocationDevice(Cow::Borrowed(c"CudaPinned"));
 	pub const CANN: AllocationDevice<'static> = AllocationDevice(Cow::Borrowed(c"Cann"));
@@ -268,8 +283,12 @@ impl<'s> AllocationDevice<'s> {
 	pub const HIP_PINNED: AllocationDevice<'static> = AllocationDevice(Cow::Borrowed(c"HipPinned"));
 	pub const OPENVINO_CPU: AllocationDevice<'static> = AllocationDevice(Cow::Borrowed(c"OpenVINO_CPU"));
 	pub const OPENVINO_GPU: AllocationDevice<'static> = AllocationDevice(Cow::Borrowed(c"OpenVINO_GPU"));
+	pub const OPENVINO_RT: AllocationDevice<'static> = AllocationDevice(Cow::Borrowed(c"OpenVINO_RT"));
+	pub const OPENVINO_RT_NPU: AllocationDevice<'static> = AllocationDevice(Cow::Borrowed(c"OpenVINO_RT_NPU"));
 	pub const QNN_HTP_SHARED: AllocationDevice<'static> = AllocationDevice(Cow::Borrowed(c"QnnHtpShared"));
-	pub const WEBGPU_BUFFER: AllocationDevice<'static> = AllocationDevice(Cow::Borrowed(c"WebGPU_Buffer"));
+	pub const WEBGPU_BUFFER: AllocationDevice<'static> =
+		AllocationDevice(Cow::Borrowed(if cfg!(feature = "api-25") { c"WebGPU_Buf" } else { c"WebGPU_Buffer" }));
+	pub const WEBNN_TEN: AllocationDevice<'static> = AllocationDevice(Cow::Borrowed(c"WebNN_Ten"));
 
 	pub fn new(name: &str) -> Self {
 		AllocationDevice(Cow::Owned(CString::from_str(name).expect("invalid device name")))
@@ -289,6 +308,7 @@ impl PartialEq<str> for AllocationDevice<'_> {
 
 /// Execution provider allocator type.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum AllocatorType {
 	/// Default device-specific allocator.
 	Device,
@@ -310,6 +330,7 @@ impl From<AllocatorType> for ort_sys::OrtAllocatorType {
 
 /// Memory types for allocated memory.
 #[derive(Default, Debug, Copy, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum MemoryType {
 	/// Any CPU memory used by non-CPU execution provider.
 	CPUInput,
@@ -347,6 +368,7 @@ impl From<ort_sys::OrtMemType> for MemoryType {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(clippy::upper_case_acronyms)]
+#[non_exhaustive]
 pub enum DeviceType {
 	CPU,
 	GPU,
@@ -403,11 +425,10 @@ impl MemoryInfo<'static> {
 	/// ```no_run
 	/// # use ort::{memory::{Allocator, MemoryInfo, MemoryType, AllocationDevice, AllocatorType}, session::Session, value::Tensor};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
-	/// # let session = Session::builder(&env)?.commit_from_file("tests/data/upsample.onnx")?;
+	/// # let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 	/// let allocator = Allocator::new(
 	/// 	&session,
-	/// 	MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?
+	/// 	&MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?
 	/// )?;
 	///
 	/// let mut tensor = Tensor::<f32>::new(&allocator, [1_usize, 3, 224, 224])?;
@@ -456,9 +477,9 @@ impl<'a> MemoryInfo<'a> {
 	/// # }
 	/// ```
 	pub fn memory_type(&self) -> MemoryType {
-		let mut raw_type: ort_sys::OrtMemType = ort_sys::OrtMemType::OrtMemTypeDefault;
-		ortsys![unsafe MemoryInfoGetMemType(self.ptr.as_ptr(), &mut raw_type).expect("infallible")];
-		MemoryType::from(raw_type)
+		let mut raw_type = c_enum::Out::new(ort_sys::OrtMemType::OrtMemTypeDefault);
+		ortsys![unsafe MemoryInfoGetMemType(self.ptr.as_ptr(), raw_type.as_mut_ptr()).expect("infallible")];
+		raw_type.get().map_or(MemoryType::Default, MemoryType::from)
 	}
 
 	/// Returns the [`AllocatorType`] described by this struct.
@@ -471,13 +492,13 @@ impl<'a> MemoryInfo<'a> {
 	/// # }
 	/// ```
 	pub fn allocator_type(&self) -> AllocatorType {
-		let mut raw_type: ort_sys::OrtAllocatorType = ort_sys::OrtAllocatorType::OrtInvalidAllocator;
-		ortsys![unsafe MemoryInfoGetType(self.ptr.as_ptr(), &mut raw_type).expect("infallible")];
-		match raw_type {
-			ort_sys::OrtAllocatorType::OrtArenaAllocator => AllocatorType::Arena,
-			ort_sys::OrtAllocatorType::OrtDeviceAllocator => AllocatorType::Device,
-			ort_sys::OrtAllocatorType::OrtReadOnlyAllocator => AllocatorType::ReadOnly,
-			ort_sys::OrtAllocatorType::OrtInvalidAllocator => unreachable!("memory info has invalid allocator type")
+		let mut raw_type = c_enum::Out::new(ort_sys::OrtAllocatorType::OrtInvalidAllocator);
+		ortsys![unsafe MemoryInfoGetType(self.ptr.as_ptr(), raw_type.as_mut_ptr()).expect("infallible")];
+		match raw_type.get() {
+			Some(ort_sys::OrtAllocatorType::OrtArenaAllocator) => AllocatorType::Arena,
+			Some(ort_sys::OrtAllocatorType::OrtDeviceAllocator) => AllocatorType::Device,
+			Some(ort_sys::OrtAllocatorType::OrtReadOnlyAllocator) => AllocatorType::ReadOnly,
+			Some(ort_sys::OrtAllocatorType::OrtInvalidAllocator) | None => unreachable!("memory info has invalid allocator type")
 		}
 	}
 
@@ -515,9 +536,10 @@ impl<'a> MemoryInfo<'a> {
 
 	/// Returns the type of device (CPU/GPU) this memory is allocated on.
 	pub fn device_type(&self) -> DeviceType {
-		let mut raw: ort_sys::OrtMemoryInfoDeviceType = ort_sys::OrtMemoryInfoDeviceType::OrtMemoryInfoDeviceType_CPU;
-		ortsys![unsafe MemoryInfoGetDeviceType(self.ptr.as_ptr(), &mut raw)];
-		raw.into()
+		let mut raw = c_enum::Out::new(ort_sys::OrtMemoryInfoDeviceType::OrtMemoryInfoDeviceType_CPU);
+		ortsys![unsafe MemoryInfoGetDeviceType(self.ptr.as_ptr(), raw.as_mut_ptr())];
+		// default to GPU if we don't know the type cause it would probably be a bad idea to assume it's CPU-accessible!
+		raw.get().map_or(DeviceType::GPU, DeviceType::from)
 	}
 
 	/// Returns `true` if this memory is accessible by the CPU; meaning that, if a value were allocated on this device,
@@ -526,11 +548,9 @@ impl<'a> MemoryInfo<'a> {
 		// CUDA_PINNED used to be `DeviceType::CPU` pre-1.23, but now is `DeviceType::GPU`, so we have to use
 		// `MemoryInfoGetDeviceMemType` instead. But that returns `DEFAULT` (implying non-host accessible) for the CPU
 		// device, so we still need the old check too. I hate this library.
-		#[cfg(feature = "api-23")]
-		return self.device_type() == DeviceType::CPU
-			|| ortsys![unsafe MemoryInfoGetDeviceMemType(self.ptr.as_ptr())] == ort_sys::OrtDeviceMemoryType::OrtDeviceMemoryType_HOST_ACCESSIBLE;
-		#[cfg(not(feature = "api-23"))]
-		return self.device_type() == DeviceType::CPU;
+		self.device_type() == DeviceType::CPU
+			|| unsafe { c_enum::call(ortsys![MemoryInfoGetDeviceMemType], self.ptr.as_ptr()) }
+				== Some(ort_sys::OrtDeviceMemoryType::OrtDeviceMemoryType_HOST_ACCESSIBLE)
 	}
 
 	pub fn to_owned(&self) -> MemoryInfo<'static> {
@@ -570,10 +590,10 @@ impl Hash for MemoryInfo<'_> {
 
 impl AsPointer for MemoryInfo<'_> {
 	type Sys = ort_sys::OrtMemoryInfo;
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.ptr.as_ptr()
 	}
+	private_impl!();
 }
 
 impl Drop for MemoryInfo<'_> {
@@ -587,10 +607,14 @@ impl Drop for MemoryInfo<'_> {
 
 #[cfg(test)]
 mod tests {
-	use super::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType};
+	use core::hash::BuildHasher;
+	use std::collections::hash_map::RandomState;
+
+	use super::{AllocationDevice, Allocator, AllocatorType, DeviceType, MemoryInfo, MemoryType};
+	use crate::{ErrorCode, Result};
 
 	#[test]
-	fn test_memory_info_eq() -> crate::Result<()> {
+	fn test_memory_info_eq() -> Result<()> {
 		let a = MemoryInfo::new(AllocationDevice::CUDA, 1, AllocatorType::Device, MemoryType::Default)?;
 		let b = MemoryInfo::new(AllocationDevice::CUDA, 1, AllocatorType::Device, MemoryType::Default)?;
 		assert_eq!(a, b);
@@ -601,14 +625,77 @@ mod tests {
 	}
 
 	#[test]
-	#[cfg(feature = "cuda")]
-	fn test_cpu_accessible() -> crate::Result<()> {
+	fn test_cpu_accessible() -> Result<()> {
 		let mem = MemoryInfo::new(AllocationDevice::CUDA_PINNED, 0, AllocatorType::Device, MemoryType::Default)?;
 		assert!(mem.is_cpu_accessible());
 		let mem = MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?;
 		assert!(!mem.is_cpu_accessible());
 		let mem = MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::Default)?;
 		assert!(mem.is_cpu_accessible());
+		Ok(())
+	}
+
+	#[test]
+	fn test_memory_info_getters() -> Result<()> {
+		for memory_type in [MemoryType::CPUInput, MemoryType::CPUOutput, MemoryType::Default] {
+			for allocator_type in [AllocatorType::Device, AllocatorType::Arena] {
+				let info = MemoryInfo::new(AllocationDevice::CPU, 0, allocator_type, memory_type)?;
+				assert_eq!(info.memory_type(), memory_type);
+				assert_eq!(info.allocator_type(), allocator_type);
+				assert_eq!(info.allocation_device(), AllocationDevice::CPU);
+				assert_eq!(info.device_type(), DeviceType::CPU);
+				assert!(info.is_cpu_accessible());
+				assert_eq!(info.clone(), info);
+			}
+		}
+
+		let cuda = MemoryInfo::new(AllocationDevice::CUDA, 2, AllocatorType::Device, MemoryType::Default)?;
+		assert_eq!(cuda.device_id(), 2);
+		assert_eq!(cuda.device_type(), DeviceType::GPU);
+		assert!(!cuda.is_cpu_accessible());
+		assert_eq!(MemoryInfo::default(), MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::Default)?);
+		Ok(())
+	}
+
+	#[test]
+	fn test_memory_info_hash() -> Result<()> {
+		let state = RandomState::new();
+		let hash = |info: &MemoryInfo| state.hash_one(info);
+
+		let a = MemoryInfo::new(AllocationDevice::CUDA, 1, AllocatorType::Device, MemoryType::Default)?;
+		let b = MemoryInfo::new(AllocationDevice::CUDA, 1, AllocatorType::Device, MemoryType::Default)?;
+		let c = MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?;
+		assert_eq!(hash(&a), hash(&b));
+		assert_ne!(hash(&a), hash(&c));
+		Ok(())
+	}
+
+	#[test]
+	fn test_enum_conversions() {
+		for ty in [MemoryType::CPUInput, MemoryType::CPUOutput, MemoryType::Default] {
+			assert_eq!(MemoryType::from(ort_sys::OrtMemType::from(ty)), ty);
+		}
+		for ty in [DeviceType::CPU, DeviceType::GPU, DeviceType::FPGA, DeviceType::NPU] {
+			assert_eq!(DeviceType::from(ort_sys::OrtMemoryInfoDeviceType::from(ty)), ty);
+		}
+		assert_eq!(ort_sys::OrtAllocatorType::from(AllocatorType::ReadOnly), ort_sys::OrtAllocatorType::OrtReadOnlyAllocator);
+		assert_eq!(MemoryType::CPU, MemoryType::CPUOutput);
+	}
+
+	#[test]
+	fn test_allocated_block() -> Result<()> {
+		let allocator = Allocator::default();
+		let mut block = allocator.alloc::<u32>(4)?;
+		assert!(!block.as_ptr().is_null());
+		assert_eq!(block.as_mut_ptr().cast_const(), block.as_ptr());
+		assert_eq!(block.allocator().memory_info(), allocator.memory_info());
+		unsafe { *block.as_mut_ptr().cast::<u32>() = 0 };
+		drop(block);
+
+		let Err(err) = allocator.alloc::<u64>(usize::MAX) else {
+			panic!("allocation size should overflow");
+		};
+		assert_eq!(err.code(), ErrorCode::InvalidArgument);
 		Ok(())
 	}
 }

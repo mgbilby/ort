@@ -1,7 +1,8 @@
-use alloc::{ffi::CString, sync::Arc};
+use alloc::{ffi::CString, sync::Arc, vec::Vec};
 use core::{
+	any::Any,
 	ffi::c_char,
-	mem::{ManuallyDrop, forget},
+	mem::{self, ManuallyDrop, forget},
 	ptr::{self, NonNull}
 };
 
@@ -12,8 +13,7 @@ use crate::{
 	memory::AllocatorHandle,
 	operator::Attribute,
 	ortsys,
-	session::{Session, builder::SessionBuilder},
-	util::{MiniMap, run_on_drop, with_cstr, with_cstr_ptr_array},
+	util::{run_on_drop, with_cstr, with_cstr_ptr_array},
 	value::{Outlet, TensorValueTypeMarker, Value, ValueFlags}
 };
 
@@ -55,6 +55,8 @@ pub fn editor_api() -> Result<&'static ort_sys::OrtModelEditorApi> {
 #[derive(Debug)]
 #[repr(transparent)]
 pub struct Node(NonNull<ort_sys::OrtNode>);
+
+unsafe impl Send for Node {}
 
 impl Node {
 	/// Creates a new node in a [`Graph`].
@@ -139,6 +141,7 @@ impl AsPointer for Node {
 	fn ptr(&self) -> *const Self::Sys {
 		self.0.as_ptr()
 	}
+	private_impl!();
 }
 
 impl Drop for Node {
@@ -153,41 +156,51 @@ impl Drop for Node {
 #[derive(Debug)]
 pub struct Graph {
 	ptr: NonNull<ort_sys::OrtGraph>,
-	_initializer_allocators: MiniMap<usize, Arc<AllocatorHandle>>
+	_extras: Vec<Arc<dyn Any + Send + Sync>>
 }
+
+unsafe impl Send for Graph {}
 
 impl Graph {
 	pub fn new() -> Result<Self> {
 		let mut out = ptr::null_mut();
 		ortsys![@editor: unsafe CreateGraph(&mut out)?; nonNull(out)];
 		crate::logging::create!(Graph, out);
-		Ok(Self {
-			ptr: out,
-			_initializer_allocators: MiniMap::new()
-		})
+		Ok(Self { ptr: out, _extras: Vec::new() })
 	}
 
 	pub fn set_inputs(&mut self, inputs: impl IntoIterator<Item = Outlet>) -> Result<()> {
-		let inputs: SmallVec<[NonNull<ort_sys::OrtValueInfo>; 4]> = inputs.into_iter().filter_map(|input| input.into_value_info_ptr()).collect();
+		// similar to CreateNode, these get set to null after SetGraphInputs since it takes ownership
+		let mut inputs: SmallVec<[*mut ort_sys::OrtValueInfo; 4]> = inputs
+			.into_iter()
+			.map(|input| input.into_value_info_ptr().map(|p| p.as_ptr()))
+			.collect::<Result<_>>()?;
+		let (inputs_ptr, inputs_len) = (inputs.as_mut_ptr(), inputs.len());
 		let _guard = run_on_drop(|| {
 			for ptr in &inputs {
-				ortsys![unsafe ReleaseValueInfo(ptr.as_ptr())];
+				if !ptr.is_null() {
+					ortsys![unsafe ReleaseValueInfo(*ptr)];
+				}
 			}
 		});
-		ortsys![@editor: unsafe SetGraphInputs(self.ptr.as_ptr(), inputs.as_ptr() as *mut _, inputs.len())?];
-		forget(_guard); // SetGraphInputs takes ownership of the OrtValueInfos so don't free if it succeeded
+		ortsys![@editor: unsafe SetGraphInputs(self.ptr.as_ptr(), inputs_ptr as *mut _, inputs_len)?];
+		forget(_guard);
 		Ok(())
 	}
 
 	pub fn set_outputs(&mut self, outputs: impl IntoIterator<Item = Outlet>) -> Result<()> {
-		let outputs: SmallVec<[NonNull<ort_sys::OrtValueInfo>; 4]> = outputs.into_iter().filter_map(|input| input.into_value_info_ptr()).collect();
+		let mut outputs: SmallVec<[*mut ort_sys::OrtValueInfo; 4]> = outputs
+			.into_iter()
+			.map(|input| input.into_value_info_ptr().map(|p| p.as_ptr()))
+			.collect::<Result<_>>()?;
+		let (outputs_ptr, outputs_len) = (outputs.as_mut_ptr(), outputs.len());
 		let _guard = run_on_drop(|| {
 			for ptr in &outputs {
-				ortsys![unsafe ReleaseValueInfo(ptr.as_ptr())];
+				ortsys![unsafe ReleaseValueInfo(*ptr)];
 			}
 		});
-		ortsys![@editor: unsafe SetGraphOutputs(self.ptr.as_ptr(), outputs.as_ptr() as *mut _, outputs.len())?];
-		forget(_guard); // SetGraphOutputs takes ownership of the OrtValueInfos so don't free if it succeeded
+		ortsys![@editor: unsafe SetGraphOutputs(self.ptr.as_ptr(), outputs_ptr as *mut _, outputs_len)?];
+		forget(_guard);
 		Ok(())
 	}
 
@@ -197,36 +210,44 @@ impl Graph {
 		Ok(())
 	}
 
-	pub fn add_initializer<T: TensorValueTypeMarker>(&mut self, name: impl AsRef<str>, mut initializer: Value<T>, as_external: bool) -> Result<()> {
+	pub fn add_initializer<T: TensorValueTypeMarker>(&mut self, name: impl AsRef<str>, initializer: Value<T>) -> Result<()> {
+		self.add_initializer_inner(name.as_ref(), initializer.into_dyn(), false)
+	}
+
+	pub fn add_external_initializer<T: TensorValueTypeMarker>(&mut self, name: impl AsRef<str>, initializer: Value<T>) -> Result<()> {
+		self.add_initializer_inner(name.as_ref(), initializer.into_dyn(), true)
+	}
+
+	fn add_initializer_inner(&mut self, name: &str, mut initializer: Value, as_external: bool) -> Result<()> {
 		let Some(value_inner) = Arc::get_mut(&mut initializer.inner) else {
 			return Err(Error::new("Initializers must be unique"))?;
 		};
-		if value_inner.is_backed() {
-			// `AddInitializerToGraph` wants to take ownership of the value, so the memory needs to be managed by ONNX
-			// Runtime. The documentation technically recommends using non-managed memory when `as_external
-			// = true`, but it doesn't seem like that matters.
-			return Err(Error::new("Initializers must be created via `Tensor::new`, not created from an array (try passing a `.clone()` of the value)"));
-		}
 
-		with_cstr(name.as_ref().as_bytes(), &|name| {
+		with_cstr(name.as_bytes(), &|name| {
 			ortsys![@editor: unsafe AddInitializerToGraph(self.ptr.as_ptr(), name.as_ptr(), value_inner.ptr.as_ptr(), as_external)?];
 			Ok(())
 		})?;
 
-		if let Some(allocator) = value_inner._allocator_handle.clone() {
-			self._initializer_allocators
-				.insert(allocator._drop_ptr.map_or(0, |p| p.as_ptr() as usize), allocator);
+		if let Some(allocator) = value_inner._allocator_handle.clone()
+			&& let Ok(allocator) = Arc::downcast::<AllocatorHandle>(allocator)
+		{
+			self._extras.push(allocator as _);
 		}
 
 		// Allow the `ValueInner` to be dropped so the `Arc` strong count is decremented, but don't allow it to actually
 		// *release* the underlying value, since it's now owned by ONNX Runtime.
 		value_inner.flags = ValueFlags::default();
 
+		if value_inner.is_backed() {
+			self._extras.push(Arc::clone(&initializer.inner) as _);
+		}
+
 		Ok(())
 	}
 
-	pub(crate) fn consume(self) -> *mut ort_sys::OrtGraph {
-		ManuallyDrop::new(self).ptr.as_ptr()
+	pub(crate) fn consume(self) -> (*mut ort_sys::OrtGraph, Vec<Arc<dyn Any + Send + Sync>>) {
+		let mut this = ManuallyDrop::new(self);
+		(this.ptr.as_ptr(), mem::take(&mut this._extras))
 	}
 }
 
@@ -235,6 +256,7 @@ impl AsPointer for Graph {
 	fn ptr(&self) -> *const Self::Sys {
 		self.ptr.as_ptr()
 	}
+	private_impl!();
 }
 
 impl Drop for Graph {
@@ -247,11 +269,11 @@ impl Drop for Graph {
 #[derive(Debug, Clone)]
 pub struct Opset {
 	domain_name: CString,
-	version: u32
+	version: i32
 }
 
 impl Opset {
-	pub fn new(domain_name: impl AsRef<str>, version: u32) -> Result<Self> {
+	pub fn new(domain_name: impl AsRef<str>, version: i32) -> Result<Self> {
 		let mut domain_name = domain_name.as_ref();
 		if domain_name == "ai.onnx" {
 			domain_name = ONNX_DOMAIN;
@@ -263,52 +285,60 @@ impl Opset {
 }
 
 #[derive(Debug)]
-#[repr(transparent)]
-pub struct Model(NonNull<ort_sys::OrtModel>);
+pub struct Model {
+	ptr: NonNull<ort_sys::OrtModel>,
+	has_graph: bool,
+	pub(crate) _extras: Vec<Arc<dyn Any + Send + Sync>>
+}
+
+unsafe impl Send for Model {}
 
 impl Model {
 	pub fn new(opsets: impl AsRef<[Opset]>) -> Result<Self> {
 		let opsets = opsets.as_ref();
 		let domain_names: SmallVec<[*const c_char; 4]> = opsets.iter().map(|p| p.domain_name.as_ptr()).collect();
-		let opset_versions: SmallVec<[i32; 4]> = opsets.iter().map(|p| p.version as i32).collect();
+		let opset_versions: SmallVec<[i32; 4]> = opsets.iter().map(|p| p.version).collect();
 
 		let mut ptr = ptr::null_mut();
 		ortsys![@editor: unsafe CreateModel(domain_names.as_ptr(), opset_versions.as_ptr(), opsets.len(), &mut ptr)?; nonNull(ptr)];
 		crate::logging::create!(Model, ptr);
-		Ok(Self(ptr))
+		Ok(Self {
+			ptr,
+			has_graph: false,
+			_extras: Vec::new()
+		})
 	}
 
 	pub fn set_graph(&mut self, graph: Graph) -> Result<()> {
-		let graph = graph.consume();
-		ortsys![@editor: unsafe AddGraphToModel(self.0.as_ptr(), graph)?]; // infallible (errors on null pointer)
+		let (graph, extras) = graph.consume();
+		ortsys![@editor: unsafe AddGraphToModel(self.ptr.as_ptr(), graph)?]; // infallible (errors on null pointer)
+		self.has_graph = true;
+		self._extras.extend(extras);
 		Ok(())
 	}
 
-	pub fn into_session(self, options: &SessionBuilder) -> Result<Session> {
-		let mut session_ptr = ptr::null_mut();
-		ortsys![@editor:
-			unsafe CreateSessionFromModel(
-				options.environment.ptr(),
-				self.0.as_ptr(),
-				options.ptr(),
-				&mut session_ptr
-			)?;
-			nonNull(session_ptr)
-		];
-		options.commit_finalize(session_ptr)
+	/// ONNX Runtime just assumes that a model has a graph wherever it uses one so we have to protect it to avoid a
+	/// nullptr deref
+	pub(crate) fn ensure_has_graph(&self) -> Result<()> {
+		if self.has_graph {
+			Ok(())
+		} else {
+			Err(Error::new("Model has no graph; add one with `Model::set_graph` first"))
+		}
 	}
 }
 
 impl AsPointer for Model {
 	type Sys = ort_sys::OrtModel;
 	fn ptr(&self) -> *const Self::Sys {
-		self.0.as_ptr()
+		self.ptr.as_ptr()
 	}
+	private_impl!();
 }
 
 impl Drop for Model {
 	fn drop(&mut self) {
-		ortsys![unsafe ReleaseModel(self.0.as_ptr())];
-		crate::logging::drop!(Model, self.0);
+		ortsys![unsafe ReleaseModel(self.ptr.as_ptr())];
+		crate::logging::drop!(Model, self.ptr);
 	}
 }

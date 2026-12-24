@@ -28,7 +28,9 @@ mod util;
 
 pub use self::{
 	session::sync_outputs,
-	tensor::{ImageFormat, ImageNorm, ImageTensorLayout, SyncDirection, TensorFromImage, TensorFromImageOptions, TensorFromUrlOptions, ValueExt}
+	tensor::{
+		ImageFormat, ImageNorm, ImageNormOption, ImageTensorLayout, SyncDirection, TensorFromImage, TensorFromImageOptions, TensorFromUrlOptions, ValueExt
+	}
 };
 
 pub type Result<T, E = Error> = core::result::Result<T, E>;
@@ -86,10 +88,9 @@ pub const FEATURE_WEBNN: u8 = FEATURE_WEBGPU;
 ///
 /// async fn init_model() -> anyhow::Result<Session> {
 /// 	// This must be called at least once before using any `ort` API.
-/// 	ort::set_api(ort_web::api(FEATURE_WEBGL | FEATURE_WEBGPU).await?);
+/// 	unsafe { ort::set_api(ort_web::api(FEATURE_WEBGL | FEATURE_WEBGPU).await?) };
 ///
-/// 	let env = ort::init().build()?;
-/// 	let session = Session::builder(&env)?.commit_from_url("https://...").await?;
+/// 	let session = Session::builder()?.commit_from_url("https://...").await?;
 /// 	Ok(session)
 /// }
 /// ```
@@ -103,7 +104,8 @@ pub const FEATURE_WEBNN: u8 = FEATURE_WEBGPU;
 /// 	let dist = Dist::new("https://cdn.jsdelivr.net/npm/onnxruntime-web@1.27.0/dist/")
 /// 		// load the WebGPU build
 /// 		.with_script_name("ort.webgpu.min.js");
-/// 	ort::set_api(ort_web::api(dist).await?);
+/// 	unsafe { ort::set_api(ort_web::api(dist).await?) };
+/// 	# todo!()
 /// }
 /// ```
 pub async fn api<L: Loadable>(config: L) -> Result<ort_sys::OrtApi> {

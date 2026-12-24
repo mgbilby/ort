@@ -4,12 +4,16 @@ use core::{ffi::c_char, ptr};
 #[cfg(all(feature = "api-24", feature = "std"))]
 use std::path::Path;
 
-#[cfg(feature = "api-23")]
-use crate::memory::MemoryInfo;
-use crate::{AsPointer, Error, Result, memory::DeviceType, ortsys};
+use crate::{
+	AsPointer, Error, Result,
+	memory::{DeviceType, MemoryInfo},
+	ortsys,
+	util::c_enum
+};
 #[cfg(feature = "api-24")]
 use crate::{ep::ExecutionProvider, memory::Allocator, util::with_cstr};
 
+#[derive(Debug, Clone, Copy)]
 pub struct Device<'e> {
 	ptr: NonNull<ort_sys::OrtEpDevice>,
 	_p: PhantomData<&'e ()>
@@ -20,12 +24,12 @@ impl<'e> Device<'e> {
 		Self { ptr, _p: PhantomData }
 	}
 
-	/// Returns the [name of the EP](crate::ep::ExecutionProvider::name) this device belongs to.
+	/// Returns the [name of the EP](crate::ep::ExecutionProvider::NAME) this device belongs to.
 	///
 	/// ```
 	/// # use ort::environment::Environment;
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
+	/// let env = Environment::current()?;
 	/// let cpu = env.devices().next().unwrap();
 	/// assert!(matches!(cpu.ep(), Ok("CPUExecutionProvider")));
 	/// # Ok(())
@@ -38,12 +42,12 @@ impl<'e> Device<'e> {
 
 	/// Returns the name of the EP vendor this device belongs to, e.g. `"Microsoft"` for DirectML devices.
 	///
-	/// For the *manufacturer* of the device, see [`Device::vendor`].
+	/// For the *manufacturer* of the device, see [`HardwareDevice::vendor`].
 	///
 	/// ```
 	/// # use ort::environment::Environment;
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
+	/// let env = Environment::current()?;
 	/// let cpu = env.devices().next().unwrap();
 	/// assert!(matches!(cpu.ep_vendor(), Ok("Microsoft")));
 	/// # Ok(())
@@ -61,10 +65,8 @@ impl<'e> Device<'e> {
 		}
 	}
 
-	#[cfg(feature = "api-23")]
-	#[cfg_attr(docsrs, doc(cfg(feature = "api-23")))]
-	pub fn memory_info(&self, host_accessible: bool) -> MemoryInfo<'_> {
-		MemoryInfo::from_raw(
+	pub fn memory_info(&self, host_accessible: bool) -> Option<MemoryInfo<'_>> {
+		Some(MemoryInfo::from_raw(
 			NonNull::new(
 				ortsys![unsafe EpDevice_MemoryInfo(self.ptr.as_ptr(), if host_accessible {
 					ort_sys::OrtDeviceMemoryType::OrtDeviceMemoryType_HOST_ACCESSIBLE
@@ -72,10 +74,9 @@ impl<'e> Device<'e> {
 					ort_sys::OrtDeviceMemoryType::OrtDeviceMemoryType_DEFAULT
 				})]
 				.cast_mut()
-			)
-			.expect("infallible"),
+			)?,
 			false
-		)
+		))
 	}
 
 	#[cfg(feature = "api-24")]
@@ -83,12 +84,12 @@ impl<'e> Device<'e> {
 	pub fn compatibility<E: ExecutionProvider>(&self, compatibility_info: &CompatibilityInfo<E>) -> Result<DeviceCompatibility> {
 		// API expects an array of devices
 		let devices = [self.ptr.as_ptr().cast_const()];
-		let mut out = ort_sys::OrtCompiledModelCompatibility::EP_NOT_APPLICABLE;
-		ortsys![unsafe GetModelCompatibilityForEpDevices(devices.as_ptr(), 1, compatibility_info.str.as_ptr(), &mut out)?];
-		Ok(match out {
-			ort_sys::OrtCompiledModelCompatibility::EP_SUPPORTED_OPTIMAL => DeviceCompatibility::SupportedOptimal,
-			ort_sys::OrtCompiledModelCompatibility::EP_SUPPORTED_PREFER_RECOMPILATION => DeviceCompatibility::SupportedPreferRecompilation,
-			ort_sys::OrtCompiledModelCompatibility::EP_UNSUPPORTED => DeviceCompatibility::Unsupported,
+		let mut out = c_enum::Out::new(ort_sys::OrtCompiledModelCompatibility::EP_NOT_APPLICABLE);
+		ortsys![unsafe GetModelCompatibilityForEpDevices(devices.as_ptr(), 1, compatibility_info.str.as_ptr(), out.as_mut_ptr())?];
+		Ok(match out.get() {
+			Some(ort_sys::OrtCompiledModelCompatibility::EP_SUPPORTED_OPTIMAL) => DeviceCompatibility::SupportedOptimal,
+			Some(ort_sys::OrtCompiledModelCompatibility::EP_SUPPORTED_PREFER_RECOMPILATION) => DeviceCompatibility::SupportedPreferRecompilation,
+			Some(ort_sys::OrtCompiledModelCompatibility::EP_UNSUPPORTED) => DeviceCompatibility::Unsupported,
 			_ => DeviceCompatibility::NotApplicable
 		})
 	}
@@ -96,12 +97,13 @@ impl<'e> Device<'e> {
 
 impl AsPointer for Device<'_> {
 	type Sys = ort_sys::OrtEpDevice;
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.ptr.as_ptr()
 	}
+	private_impl!();
 }
 
+#[derive(Debug, Clone, Copy)]
 pub struct HardwareDevice<'e> {
 	ptr: NonNull<ort_sys::OrtHardwareDevice>,
 	_p: PhantomData<&'e ()>
@@ -113,17 +115,18 @@ impl<'e> HardwareDevice<'e> {
 	/// ```
 	/// # use ort::{environment::Environment, memory::DeviceType};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
+	/// let env = Environment::current()?;
 	/// let cpu = env.devices().next().unwrap().hardware_device();
 	/// assert_eq!(cpu.ty(), DeviceType::CPU);
 	/// # Ok(())
 	/// # }
 	/// ```
 	pub fn ty(&self) -> DeviceType {
-		match ortsys![unsafe HardwareDevice_Type(self.ptr.as_ptr())] {
-			ort_sys::OrtHardwareDeviceType::OrtHardwareDeviceType_CPU => DeviceType::CPU,
-			ort_sys::OrtHardwareDeviceType::OrtHardwareDeviceType_GPU => DeviceType::GPU,
-			ort_sys::OrtHardwareDeviceType::OrtHardwareDeviceType_NPU => DeviceType::NPU
+		match unsafe { c_enum::call(ortsys![HardwareDevice_Type], self.ptr()) } {
+			Some(ort_sys::OrtHardwareDeviceType::OrtHardwareDeviceType_CPU) => DeviceType::CPU,
+			Some(ort_sys::OrtHardwareDeviceType::OrtHardwareDeviceType_GPU) => DeviceType::GPU,
+			Some(ort_sys::OrtHardwareDeviceType::OrtHardwareDeviceType_NPU) => DeviceType::NPU,
+			None => panic!("unknown hardware device type")
 		}
 	}
 
@@ -139,7 +142,7 @@ impl<'e> HardwareDevice<'e> {
 	/// ```no_run
 	/// # use ort::{environment::Environment, memory::DeviceType};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
+	/// let env = Environment::current()?;
 	/// let cpu = env.devices().next().unwrap().hardware_device();
 	/// assert_eq!(cpu.vendor().unwrap(), "Intel");
 	/// # Ok(())
@@ -149,14 +152,18 @@ impl<'e> HardwareDevice<'e> {
 		let vendor = ortsys![unsafe HardwareDevice_Vendor(self.ptr.as_ptr())];
 		unsafe { CStr::from_ptr(vendor) }.to_str().map_err(Error::from)
 	}
+
+	pub fn vendor_id(&self) -> u32 {
+		ortsys![unsafe HardwareDevice_VendorId(self.ptr.as_ptr())]
+	}
 }
 
 impl AsPointer for HardwareDevice<'_> {
 	type Sys = ort_sys::OrtHardwareDevice;
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.ptr.as_ptr()
 	}
+	private_impl!();
 }
 
 #[cfg(feature = "api-24")]
@@ -204,8 +211,6 @@ impl<E> Drop for CompatibilityInfo<E> {
 	}
 }
 
-#[cfg(feature = "api-23")]
-#[cfg_attr(docsrs, doc(cfg(feature = "api-23")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DeviceCompatibility {
@@ -220,7 +225,6 @@ pub enum DeviceCompatibility {
 	Unsupported
 }
 
-#[cfg(feature = "api-23")]
 impl DeviceCompatibility {
 	#[inline]
 	pub const fn is_supported(&self) -> bool {
@@ -230,13 +234,12 @@ impl DeviceCompatibility {
 
 #[cfg(test)]
 mod tests {
-	use crate::{Result, session::Session, test_util::test_env};
+	use crate::{AsPointer, Result, environment::Environment, memory::DeviceType, session::Session};
 
 	#[test]
 	fn test_session_devices() -> Result<()> {
-		let env = test_env();
-
-		let _session1 = Session::builder(env)?
+		let env = Environment::current()?;
+		let _session1 = Session::builder()?
 			.with_devices(env.devices().next(), None)?
 			.commit_from_file("tests/data/upsample.onnx")?;
 
@@ -244,10 +247,51 @@ mod tests {
 			("CPUExecutionProvider.use_arena".to_string(), "1".to_string()),
 			("XnnpackExecutionProvider.num_threads".to_string(), "4".to_string()),
 		];
-		let _session2 = Session::builder(env)?
+		let _session2 = Session::builder()?
 			.with_devices(env.devices().next(), Some(&options))?
 			.commit_from_file("tests/data/upsample.onnx")?;
 
 		Ok(())
+	}
+
+	#[test]
+	fn test_cpu_device() -> Result<()> {
+		let env = Environment::current()?;
+		let cpu = env
+			.devices()
+			.find(|d| d.ep().is_ok_and(|ep| ep == "CPUExecutionProvider"))
+			.expect("the CPU EP should always have a device");
+		assert!(!cpu.ptr().is_null());
+		assert_eq!(cpu.ep_vendor()?, "Microsoft");
+
+		let hardware = cpu.hardware_device();
+		assert!(!hardware.ptr().is_null());
+		assert_eq!(hardware.ty(), DeviceType::CPU);
+		let _ = hardware.id();
+		assert!(hardware.vendor().is_ok());
+		Ok(())
+	}
+
+	#[test]
+	#[cfg(feature = "api-24")]
+	fn test_compatibility_info_missing() -> Result<()> {
+		use super::CompatibilityInfo;
+		use crate::ep;
+
+		assert!(CompatibilityInfo::<ep::CPU>::from_compiled_model_file("tests/data/upsample.onnx")?.is_none());
+		let model = std::fs::read("tests/data/upsample.onnx").expect("failed to read model");
+		assert!(CompatibilityInfo::<ep::CPU>::from_compiled_model_bytes(&model)?.is_none());
+		assert!(CompatibilityInfo::<ep::CPU>::from_compiled_model_bytes(b"not a model").is_err());
+		Ok(())
+	}
+
+	#[test]
+	fn test_device_compatibility_sanity() {
+		use super::DeviceCompatibility;
+
+		assert!(DeviceCompatibility::SupportedOptimal.is_supported());
+		assert!(DeviceCompatibility::SupportedPreferRecompilation.is_supported());
+		assert!(!DeviceCompatibility::Unsupported.is_supported());
+		assert!(!DeviceCompatibility::NotApplicable.is_supported());
 	}
 }

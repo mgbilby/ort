@@ -3,8 +3,7 @@
 //! ```
 //! # use ort::{session::Session, value::TensorRef};
 //! # fn main() -> ort::Result<()> {
-//! # let env = ort::test_util::test_env().clone();
-//! let mut session = Session::builder(&env)?.commit_from_file("tests/data/upsample.onnx")?;
+//! let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 //! let input = ndarray::Array4::<f32>::zeros((1, 64, 64, 3));
 //! let outputs = session.run(ort::inputs![TensorRef::from_array_view(&input)?])?;
 //! # 	Ok(())
@@ -35,10 +34,7 @@ use crate::{
 	util::{AllocatedString, with_cstr},
 	value::{Outlet, ValueType}
 };
-#[cfg(feature = "api-23")]
-use crate::{memory::MemoryInfo, util::MiniMap};
 
-#[cfg(feature = "api-20")]
 mod adapter;
 #[cfg(all(feature = "std", not(all(target_family = "wasm", target_os = "unknown"))))]
 mod r#async;
@@ -50,48 +46,94 @@ mod metadata;
 mod output;
 mod run;
 mod run_options;
-#[cfg(feature = "api-20")]
-#[cfg_attr(docsrs, doc(cfg(feature = "api-20")))]
-pub use self::adapter::Adapter;
+#[cfg(all(feature = "std", not(all(target_family = "wasm", target_os = "unknown"))))]
+mod run_queue;
 #[cfg(all(feature = "std", not(all(target_family = "wasm", target_os = "unknown"))))]
 pub use self::r#async::InferenceFut;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-pub use self::io_binding::IoBinding;
-use self::{builder::SessionBuilder, run_options::UntypedRunOptions};
+pub use self::io_binding::{BindableInput, BindableOutput, IoBinding};
+#[cfg(all(feature = "unstable-training", not(all(target_family = "wasm", target_os = "unknown"))))]
+pub(crate) use self::run::OutputAliasGuard;
 pub use self::{
-	input::{SessionInputValue, SessionInputs},
+	adapter::Adapter,
+	input::{InputName, SessionInputValue, SessionInputs},
 	metadata::ModelMetadata,
 	output::SessionOutputs,
 	run_options::{HasSelectedOutputs, NoSelectedOutputs, OutputSelector, RunOptions, SelectedOutputMarker}
 };
+use self::{builder::SessionBuilder, run_options::UntypedRunOptions};
 
 /// Holds onto an [`ort_sys::OrtSession`] pointer and its associated allocator.
 ///
 /// Internally, this is wrapped in an [`Arc`] and shared between a [`Session`] and any [`Value`]s created as a result
 /// of [`Session::run`] to ensure that the [`Value`]s are kept alive until all references to the session are dropped.
+///
+/// [`Value`]: crate::value::Value
 #[derive(Debug)]
-pub struct SharedSessionInner {
+pub(crate) struct SharedSessionInner {
 	session_ptr: NonNull<ort_sys::OrtSession>,
-	pub(crate) allocator: Allocator,
-	#[cfg(feature = "api-23")]
-	pub(crate) inputs_memory_info: MiniMap<String, MemoryInfo<'static>>,
-	#[cfg(feature = "api-23")]
-	pub(crate) outputs_memory_info: MiniMap<String, MemoryInfo<'static>>,
+	pub(crate) initialized: bool,
+
+	/// Whether runs of this session can't overlap because one of its EPs doesn't support concurrent runs.
+	pub(crate) exclusive_runs: bool,
+	#[cfg(all(feature = "std", not(all(target_family = "wasm", target_os = "unknown"))))]
+	pub(crate) run_queue: run_queue::RunQueue,
+	#[cfg(all(feature = "std", not(all(target_family = "wasm", target_os = "unknown"))))]
+	pub(crate) async_runs: r#async::AsyncRunTracker,
+	#[cfg(not(feature = "std"))]
+	pub(crate) run_lock: crate::util::Mutex<()>,
+
 	/// Additional things we may need to hold onto for the duration of this session, like `OperatorDomain`s and
 	/// DLL handles for operator libraries.
 	_extras: SmallVec<[Arc<dyn Any>; 4]>,
-	_environment: Environment
+	_environment: Arc<Environment>
 }
 
 unsafe impl Send for SharedSessionInner {}
 unsafe impl Sync for SharedSessionInner {}
 
+#[cfg(all(feature = "std", not(all(target_family = "wasm", target_os = "unknown"))))]
+pub(crate) type RunGuard<'s> = run_queue::RunGuard<'s>;
+#[cfg(not(feature = "std"))]
+pub(crate) type RunGuard<'s> = crate::util::MutexGuard<'s, ()>;
+#[cfg(all(feature = "std", target_family = "wasm", target_os = "unknown"))]
+pub(crate) type RunGuard<'s> = PhantomData<&'s ()>;
+
+impl SharedSessionInner {
+	/// Acquires a lock if runs on this session can't overlap ([`SharedSessionInner::exclusive_runs`])
+	#[inline]
+	pub(crate) fn lock_for_runs(&self) -> Option<RunGuard<'_>> {
+		if !self.exclusive_runs {
+			return None;
+		}
+		#[cfg(all(feature = "std", not(all(target_family = "wasm", target_os = "unknown"))))]
+		return Some(self.run_queue.acquire());
+		#[cfg(not(feature = "std"))]
+		return Some(self.run_lock.lock());
+		#[cfg(all(feature = "std", target_family = "wasm", target_os = "unknown"))]
+		return None;
+	}
+
+	/// Ensures no run is going on, regardless of `exclusive_runs`, for things that mutate internal state
+	/// (e.g. `set_workload_type`)
+	#[inline]
+	pub(crate) fn wait_for_runs(&self) -> Option<RunGuard<'_>> {
+		#[cfg(all(feature = "std", not(all(target_family = "wasm", target_os = "unknown"))))]
+		if !self.exclusive_runs {
+			self.async_runs.wait_for_idle();
+			return None;
+		}
+
+		self.lock_for_runs()
+	}
+}
+
 impl AsPointer for SharedSessionInner {
 	type Sys = ort_sys::OrtSession;
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.session_ptr.as_ptr()
 	}
+	private_impl!();
 }
 
 impl Drop for SharedSessionInner {
@@ -108,21 +150,12 @@ impl Drop for SharedSessionInner {
 /// ```
 /// # use ort::{session::Session, value::TensorRef};
 /// # fn main() -> ort::Result<()> {
-/// # let env = ort::test_util::test_env().clone();
-/// let mut session = Session::builder(&env)?.commit_from_file("tests/data/upsample.onnx")?;
+/// let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 /// let input = ndarray::Array4::<f32>::zeros((1, 64, 64, 3));
 /// let outputs = session.run(ort::inputs![TensorRef::from_array_view(&input)?])?;
 /// # 	Ok(())
 /// # }
 /// ```
-///
-/// ### Why does `run` take `&mut self`?
-/// `run_*` methods take `&mut self` not because they mutate internal state, but because various ONNX Runtime
-/// internals -- like certain EP allocators or statistics trackers -- are not thread safe. Previous versions of
-/// `ort` that allowed concurrent inference often saw crashes and memory corruption, hence the change.
-///
-/// If you need concurrent inference, we recommend creating one session per thread or batching multiple requests
-/// at once until ONNX Runtime's thread safety issues are fixed.
 #[derive(Debug)]
 pub struct Session {
 	pub(crate) inner: Arc<SharedSessionInner>,
@@ -156,13 +189,8 @@ impl Session {
 	}
 
 	/// Creates a new [`SessionBuilder`].
-	pub fn builder(environment: &Environment) -> Result<SessionBuilder> {
-		SessionBuilder::new(environment)
-	}
-
-	/// Returns this session's [`Allocator`].
-	pub fn allocator(&self) -> &Allocator {
-		&self.inner.allocator
+	pub fn builder() -> Result<SessionBuilder> {
+		SessionBuilder::new()
 	}
 
 	/// Creates a new [`IoBinding`] for this session.
@@ -171,32 +199,24 @@ impl Session {
 		IoBinding::new(self)
 	}
 
-	/// Get a shared ([`Arc`]'d) reference to the underlying [`SharedSessionInner`], which holds the
-	/// [`ort_sys::OrtSession`] pointer and the session allocator.
-	#[must_use]
-	pub fn inner(&self) -> Arc<SharedSessionInner> {
-		Arc::clone(&self.inner)
-	}
-
 	/// Returns a list of initializers which are overridable (i.e. also graph inputs).
 	///
 	/// ```
 	/// # use std::sync::Arc;
 	/// # use ort::{session::{RunOptions, Session}, value::{Value, ValueType, TensorRef, TensorElementType}};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
-	/// let session = Session::builder(&env)?.commit_from_file("tests/data/overridable_initializer.onnx")?;
+	/// let session = Session::builder()?.commit_from_file("tests/data/overridable_initializer.onnx")?;
 	///
 	/// let mut overridable_initializers = session.overridable_initializers();
 	/// assert_eq!(overridable_initializers.len(), 1);
 	/// let f1 = overridable_initializers.pop().unwrap();
-	/// assert_eq!(f1.name(), "F1");
+	/// assert_eq!(f1.name().as_ref(), "F1");
 	/// assert!(f1.dtype().is_tensor());
 	/// # 	Ok(())
 	/// # }
 	/// ```
 	#[must_use]
-	pub fn overridable_initializers(&self) -> Vec<OverridableInitializer> {
+	pub fn overridable_initializers(&self) -> Vec<Outlet> {
 		// can only fail if:
 		// - index is out of bounds (impossible because of the loop)
 		// - the model is not loaded (how could this even be possible?)
@@ -212,7 +232,7 @@ impl Session {
 				let mut typeinfo_ptr: *mut ort_sys::OrtTypeInfo = ptr::null_mut();
 				ortsys![unsafe SessionGetOverridableInitializerTypeInfo(self.ptr(), i, &mut typeinfo_ptr).expect("infallible"); nonNull(typeinfo_ptr)];
 				let dtype = unsafe { ValueType::from_type_info(typeinfo_ptr) };
-				OverridableInitializer { name, dtype }
+				Outlet::new(name, dtype)
 			})
 			.collect()
 	}
@@ -231,8 +251,8 @@ impl Session {
 		Ok(out)
 	}
 
-	#[cfg(feature = "api-20")]
 	pub(crate) fn set_dynamic_option(&mut self, key: *const c_char, value: *const c_char) -> Result<()> {
+		let _run_guard = self.inner.wait_for_runs();
 		ortsys![unsafe SetEpDynamicOptions(self.inner.session_ptr.as_ptr(), &key, &value, 1)?];
 		Ok(())
 	}
@@ -245,14 +265,11 @@ impl Session {
 	/// # use std::sync::Arc;
 	/// # use ort::{session::{RunOptions, Session}, value::{Value, ValueType, TensorRef, TensorElementType}};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
-	/// let session = Session::builder(&env)?.commit_from_file("tests/data/lora_model.onnx")?;
+	/// let session = Session::builder()?.commit_from_file("tests/data/lora_model.onnx")?;
 	/// assert_eq!(session.opset_for_domain(ort::editor::ONNX_DOMAIN), Some(21));
 	/// # 	Ok(())
 	/// # }
 	/// ```
-	#[cfg(feature = "api-22")]
-	#[cfg_attr(docsrs, doc(cfg(feature = "api-22")))]
 	pub fn opset_for_domain(&self, domain: impl AsRef<str>) -> Option<u32> {
 		with_cstr(domain.as_ref().as_bytes(), &|domain| {
 			let mut opset = 0;
@@ -287,41 +304,18 @@ macro_rules! mut_methods {
 			)*
 		}
 	};
-
-	($(
-		$(#[$m:meta])*
-		$vis:vis async fn $name:ident $([$($fn_bounds:tt)*])? (&$($lt:lifetime)? mut $self:ident $(, $arg:ident: $arg_ty:ty)*) $(-> $ret:ty)?
-		$body:block
-	)*) => {
-		impl $crate::session::Session {
-			$(
-				$(#[$m])*
-				$vis async fn $name $(<$($fn_bounds)*>)? (&$($lt)? mut $self $(, $arg: $arg_ty)*) $(-> $ret)?
-				$body
-			)*
-		}
-
-		impl<'ims> $crate::session::InMemorySession<'ims> {
-			$(
-				$(#[$m])*
-				$vis async fn $name $(<$($fn_bounds)*>)? (&$($lt)? mut $self $(, $arg: $arg_ty)*) $(-> $ret)?
-				{
-					$self.session.$name($($arg),*).await
-				}
-			)*
-		}
-	};
 }
-pub(crate) use mut_methods;
 
 mut_methods! {
 	/// Ends profiling for this session. Returns the file name of the finalized profile.
 	///
 	/// Note that this must be explicitly called at the end of profiling, otherwise the profiling file will be empty.
 	pub fn end_profiling(&mut self) -> Result<String> {
+		let mut allocator = Allocator::default();
+		let _run_guard = self.inner.wait_for_runs();
 		let mut profiling_name: *mut c_char = ptr::null_mut();
-		ortsys![unsafe SessionEndProfiling(self.inner.session_ptr.as_ptr(), self.inner.allocator.ptr().cast_mut(), &mut profiling_name)?; nonNull(profiling_name)];
-		unsafe { AllocatedString::from_ptr(profiling_name.as_ptr(), &self.inner.allocator) }.map(|x| x.to_string())
+		ortsys![unsafe SessionEndProfiling(self.inner.session_ptr.as_ptr(), allocator.ptr_mut(), &mut profiling_name)?; nonNull(profiling_name)];
+		unsafe { AllocatedString::from_ptr(profiling_name.as_ptr(), &allocator) }.map(|x| x.to_string())
 	}
 
 	/// Sets this session's [workload type][`WorkloadType`] to instruct execution providers to prioritize performance or
@@ -331,8 +325,7 @@ mut_methods! {
 	/// # use std::sync::Arc;
 	/// # use ort::{session::{RunOptions, Session, WorkloadType}, value::{Value, ValueType, TensorRef, TensorElementType}};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
-	/// let mut session = Session::builder(&env)?.commit_from_file("tests/data/upsample.onnx")?;
+	/// let mut session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 	/// session.set_workload_type(WorkloadType::Efficient)?;
 	///
 	/// let input = ndarray::Array4::<f32>::zeros((1, 64, 64, 3));
@@ -340,8 +333,6 @@ mut_methods! {
 	/// # 	Ok(())
 	/// # }
 	/// ```
-	#[cfg(feature = "api-20")]
-	#[cfg_attr(docsrs, doc(cfg(feature = "api-20")))]
 	pub fn set_workload_type(&mut self, workload_type: WorkloadType) -> Result<()> {
 		static KEY: &[u8] = b"ep.dynamic.workload_type\0";
 		match workload_type {
@@ -369,31 +360,13 @@ unsafe impl Sync for Session {}
 
 impl AsPointer for Session {
 	type Sys = ort_sys::OrtSession;
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.inner.ptr()
 	}
-}
-
-#[derive(Debug, Clone)]
-pub struct OverridableInitializer {
-	name: String,
-	dtype: ValueType
-}
-
-impl OverridableInitializer {
-	pub fn name(&self) -> &str {
-		&self.name
-	}
-
-	pub fn dtype(&self) -> &ValueType {
-		&self.dtype
-	}
+	private_impl!();
 }
 
 pub(crate) mod io {
-	use alloc::vec;
-
 	use super::*;
 
 	pub(super) fn extract_io_count(
@@ -451,24 +424,52 @@ pub(crate) mod io {
 		let dtype = extract_io(ortsys![SessionGetOutputTypeInfo], session_ptr, i)?;
 		Ok(Outlet::new(name, dtype))
 	}
+}
 
-	#[cfg(feature = "api-23")]
-	pub(super) fn extract_io_memory_info(
-		f: unsafe extern "system" fn(*const ort_sys::OrtSession, *mut *const ort_sys::OrtMemoryInfo, usize) -> ort_sys::OrtStatusPtr,
-		session_ptr: NonNull<ort_sys::OrtSession>,
-		outlets: &[Outlet]
-	) -> Result<MiniMap<String, MemoryInfo<'static>>> {
-		let mut memory_info_ptrs = vec![ptr::null(); outlets.len()];
-		let status = unsafe { f(session_ptr.as_ptr(), memory_info_ptrs.as_mut_ptr(), memory_info_ptrs.len()) };
-		unsafe { Error::result_from_status(status) }?;
-		let mut memory_infos = MiniMap::new();
-		for (ptr, outlet) in memory_info_ptrs.iter().zip(outlets.iter()) {
-			let Some(ptr) = NonNull::new(*ptr as *mut ort_sys::OrtMemoryInfo) else {
-				crate::util::cold();
-				return Err(crate::Error::new("expected in/output memory info to not be null"));
-			};
-			memory_infos.insert(outlet.name().to_string(), MemoryInfo::from_raw(ptr, false));
-		}
-		Ok(memory_infos)
+#[cfg(test)]
+mod tests {
+	use std::{env, fs, path::PathBuf, process};
+
+	use super::Session;
+	use crate::{Result, value::Tensor};
+
+	#[test]
+	fn test_profiling() -> Result<()> {
+		let dir = env::temp_dir().join(format!("ort-session-profiling-{}", process::id()));
+		fs::create_dir_all(&dir).expect("failed to create profiling directory");
+
+		let mut session = Session::builder()?
+			.with_profiling(dir.join("session"))?
+			.commit_from_file("tests/data/mul_add.onnx")?;
+		assert!(session.profiling_start_ns()? > 0);
+		session.run(crate::inputs![Tensor::<f32>::from_array(([1_usize, 3], vec![1.0, 2.0, 3.0]))?])?;
+
+		let profile = PathBuf::from(session.end_profiling()?);
+		let contents = fs::read_to_string(&profile).expect("failed to read profile");
+		let _ = fs::remove_dir_all(&dir);
+		assert!(profile.starts_with(&dir), "{profile:?} should be in {dir:?}");
+		assert!(contents.contains("model_run"), "profile should have run data");
+
+		Ok(())
+	}
+
+	#[test]
+	fn test_profiling_disabled() -> Result<()> {
+		let session = Session::builder()?.commit_from_file("tests/data/mul_add.onnx")?;
+		assert_eq!(session.profiling_start_ns()?, 0);
+		Ok(())
+	}
+
+	#[test]
+	fn test_set_workload_type() -> Result<()> {
+		use super::WorkloadType;
+
+		let mut session = Session::builder()?.commit_from_file("tests/data/mul_add.onnx")?;
+		session.set_workload_type(WorkloadType::Efficient)?;
+		session.set_workload_type(WorkloadType::default())?;
+		let outputs = session.run(crate::inputs![Tensor::<f32>::from_array(([1_usize, 3], vec![1.0, 2.0, 3.0]))?])?;
+		assert_eq!(outputs["y"].try_extract_tensor::<f32>()?.1, [2.0, 4.0, 6.0]);
+
+		Ok(())
 	}
 }

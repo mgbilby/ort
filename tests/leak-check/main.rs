@@ -9,7 +9,7 @@ use ort::{
 struct CustomOpOne;
 
 impl Operator for CustomOpOne {
-	type Kernel<'attr> = BoxedKernel<'attr>;
+	type Kernel = BoxedKernel;
 
 	fn name(&self) -> &str {
 		"CustomOpOne"
@@ -23,7 +23,7 @@ impl Operator for CustomOpOne {
 		[OperatorOutput::required(TensorElementType::Float32)]
 	}
 
-	fn create_kernel<'attr>(&self, _: &KernelContext<'attr>) -> ort::Result<Self::Kernel<'attr>> {
+	fn create_kernel(&self, _: &KernelContext) -> ort::Result<Self::Kernel> {
 		Ok(Box::new(|ctx: &ComputeContext| {
 			let x = ctx.input(0)?.unwrap();
 			let y = ctx.input(1)?.unwrap();
@@ -47,7 +47,7 @@ impl Operator for CustomOpOne {
 struct CustomOpTwo;
 
 impl Operator for CustomOpTwo {
-	type Kernel<'attr> = BoxedKernel<'attr>;
+	type Kernel = BoxedKernel;
 
 	fn name(&self) -> &str {
 		"CustomOpTwo"
@@ -61,7 +61,7 @@ impl Operator for CustomOpTwo {
 		[OperatorOutput::required(TensorElementType::Int32)]
 	}
 
-	fn create_kernel<'attr>(&self, _: &KernelContext<'attr>) -> ort::Result<Self::Kernel<'attr>> {
+	fn create_kernel(&self, _: &KernelContext) -> ort::Result<Self::Kernel> {
 		Ok(Box::new(|ctx: &ComputeContext| {
 			let x = ctx.input(0)?.unwrap();
 			let (x_shape, x) = x.try_extract_tensor::<f32>()?;
@@ -76,13 +76,13 @@ impl Operator for CustomOpTwo {
 }
 
 fn main() -> ort::Result<()> {
-	let env = ort::init().with_execution_providers([ep::CPU::default().build()]).build()?;
+	let _ = ort::init().with_execution_providers([ep::CPU::default().build()]).commit();
 
-	let mut session = Session::builder(&env)?
+	let session = Session::builder()?
 		.with_operators(OperatorDomain::new("test.customop")?.add(CustomOpOne)?.add(CustomOpTwo)?)?
 		.commit_from_file("tests/data/custom_op_test.onnx")?;
 
-	let allocator = Allocator::new(&session, MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::Default)?.clone())?;
+	let allocator = Allocator::new(&session, &MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::Default)?.clone())?;
 
 	let mut value1 = Tensor::<f32>::new(&allocator, [3_usize, 5])?;
 	{
@@ -150,7 +150,7 @@ fn main() -> ort::Result<()> {
 	}
 
 	{
-		let session = Session::builder(&env)?.commit_from_file("tests/data/overridable_initializer.onnx")?;
+		let session = Session::builder()?.commit_from_file("tests/data/overridable_initializer.onnx")?;
 		let _ = session.overridable_initializers();
 	}
 
@@ -159,15 +159,8 @@ fn main() -> ort::Result<()> {
 	}
 
 	{
-		// CPU-only builds can't create a CUDA allocator, so the commit fails after the session is created.
-		let cuda = MemoryInfo::new(AllocationDevice::CUDA_PINNED, 0, AllocatorType::Device, MemoryType::CPUOutput)?;
-		let mut builder = Session::builder(&env)?.with_allocator(cuda)?;
-		assert!(builder.commit_from_file("tests/data/upsample.onnx").is_err());
-	}
-
-	{
 		// The tensor frees its data through the allocator, so it has to keep the allocator alive.
-		let allocator = Allocator::new(&session, MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::Default)?)?;
+		let allocator = Allocator::new(&session, &MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::Default)?)?;
 		let tensor = Tensor::<f32>::new(&allocator, [16_usize])?;
 		drop(allocator);
 		drop(tensor);
@@ -175,9 +168,9 @@ fn main() -> ort::Result<()> {
 
 	{
 		let mut binding = session.create_binding()?;
-		binding.bind_input("input_1", &value1)?;
-		binding.bind_input("input_2", &value2)?;
-		binding.bind_output_to_device("output", Allocator::default().memory_info())?;
+		binding.bind_input("input_1", value1)?;
+		binding.bind_input("input_2", value2)?;
+		binding.bind_output_to_device("output", &Allocator::default().memory_info())?;
 		let _ = session.run_binding(&binding)?;
 	}
 

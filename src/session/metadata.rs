@@ -126,10 +126,10 @@ impl ModelMetadata<'_> {
 
 impl AsPointer for ModelMetadata<'_> {
 	type Sys = ort_sys::OrtModelMetadata;
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.ptr.as_ptr()
 	}
+	private_impl!();
 }
 
 impl Drop for ModelMetadata<'_> {
@@ -141,12 +141,41 @@ impl Drop for ModelMetadata<'_> {
 
 #[cfg(test)]
 mod tests {
-	use crate::{session::Session, test_util::test_env};
+	use crate::{Result, session::Session};
 
 	#[test]
-	fn test_custom_missing_key() -> crate::Result<()> {
-		let session = Session::builder(test_env())?.commit_from_file("tests/data/upsample.onnx")?;
+	fn test_custom_missing_key() -> Result<()> {
+		let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 		assert_eq!(session.metadata()?.custom("does-not-exist"), None);
+		Ok(())
+	}
+
+	#[test]
+	fn test_metadata() -> Result<()> {
+		let session = Session::builder()?.commit_from_file("tests/data/mul_add.onnx")?;
+		let metadata = session.metadata()?;
+		assert_eq!(metadata.name().as_deref(), Some("mul_add"));
+		assert_eq!(metadata.description().as_deref(), Some("for testing"));
+		assert_eq!(metadata.graph_description().as_deref(), Some("multiplies & adds"));
+		assert_eq!(metadata.producer().as_deref(), Some("generate-models.py"));
+		assert_eq!(metadata.domain().as_deref(), Some("io.pyke.ort"));
+		assert_eq!(metadata.version(), Some(42));
+		assert_eq!(metadata.custom("author").as_deref(), Some("pyke"));
+		assert_eq!(metadata.custom("license").as_deref(), Some("WTFPL"));
+		assert_eq!(metadata.custom("bad\0key"), None);
+
+		let mut keys = metadata.custom_keys()?;
+		keys.sort();
+		assert_eq!(keys, ["author", "license"]);
+		Ok(())
+	}
+
+	#[test]
+	fn test_empty_metadata() -> Result<()> {
+		let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
+		let metadata = session.metadata()?;
+		assert!(metadata.custom_keys()?.is_empty());
+		assert_eq!(metadata.description().as_deref(), Some(""));
 		Ok(())
 	}
 }

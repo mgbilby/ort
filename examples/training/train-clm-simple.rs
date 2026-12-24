@@ -7,7 +7,6 @@ use std::{
 use kdam::BarExt;
 use ort::{
 	ep,
-	memory::Allocator,
 	session::{Session, builder::SessionBuilder},
 	training::{CheckpointStrategy, Trainer, TrainerCallbacks, TrainerControl, TrainerState, TrainingArguments},
 	value::{Tensor, TensorRef}
@@ -52,15 +51,10 @@ fn main() -> ort::Result<()> {
 		.with(tracing_subscriber::fmt::layer())
 		.init();
 
-	// Create our environment, registering EPs based on feature flags; you can also simply do `ort::init().build()?`
-	let env = common::get_env()?;
+	// Register EPs based on feature flags - this isn't crucial for usage and can be removed.
+	common::init()?;
 
-	let trainer = Trainer::new_from_artifacts(
-		SessionBuilder::new(&env)?.with_execution_providers([ep::CUDA::default().build()])?,
-		Allocator::default(),
-		"tools/train-data/mini-clm",
-		None
-	)?;
+	let mut trainer = Trainer::new_from_artifacts(SessionBuilder::new()?, "tools/train-data/mini-clm", None)?;
 
 	let tokenizer = Tokenizer::from_file(
 		Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -108,7 +102,7 @@ fn main() -> ort::Result<()> {
 		let inputs = Tensor::from_array(([BATCH_SIZE, SEQUENCE_LENGTH], input_buffer.iter().map(|c| *c as i64).collect::<Vec<i64>>()))?;
 		let labels = Tensor::from_array(([BATCH_SIZE * SEQUENCE_LENGTH], label_buffer.iter().map(|c| *c as i64).collect::<Vec<i64>>()))?;
 
-		Ok((ort::inputs![inputs], ort::inputs![labels]))
+		Ok((ort::inputs![inputs, labels]))
 	};
 
 	trainer.train(
@@ -121,7 +115,7 @@ fn main() -> ort::Result<()> {
 
 	trainer.export("trained-clm.onnx", ["probs"])?;
 
-	let mut session = Session::builder(&env)?.commit_from_file("trained-clm.onnx")?;
+	let session = Session::builder()?.commit_from_file("trained-clm.onnx")?;
 
 	let mut stdout = std::io::stdout();
 

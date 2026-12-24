@@ -13,6 +13,7 @@ use core::{
 	ptr::{self}
 };
 
+pub(crate) use self::extract::{data_ptr, num_elements};
 pub use self::{
 	create::{OwnedTensorArrayData, TensorArrayData, TensorArrayDataMut, TensorArrayDataParts, ToShape},
 	element::{IntoTensorElementType, PrimitiveTensorElementType, TensorElementType, Utf8Data},
@@ -94,10 +95,10 @@ impl DynTensor {
 	/// ```no_run
 	/// # use ort::{memory::{Allocator, MemoryInfo, MemoryType, AllocationDevice, AllocatorType}, session::Session, value::{DynTensor, TensorElementType}};
 	/// # fn main() -> ort::Result<()> {
-	/// # let session = Session::builder(ort::test_util::test_env())?.commit_from_file("tests/data/upsample.onnx")?;
+	/// # let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 	/// let allocator = Allocator::new(
 	/// 	&session,
-	/// 	MemoryInfo::new(AllocationDevice::CUDA_PINNED, 0, AllocatorType::Device, MemoryType::CPUInput)?
+	/// 	&MemoryInfo::new(AllocationDevice::CUDA_PINNED, 0, AllocatorType::Device, MemoryType::CPUInput)?
 	/// )?;
 	///
 	/// let mut img_input = DynTensor::new(&allocator, TensorElementType::Float32, [1_usize, 128, 128, 3])?;
@@ -114,6 +115,16 @@ impl DynTensor {
 		let shape_ptr: *const i64 = shape.as_ptr();
 		let shape_len = shape.len();
 
+		let data_len = match data_type {
+			TensorElementType::String | TensorElementType::Undefined => None,
+			_ => Some(
+				shape
+					.num_elements()
+					.and_then(|numel| data_type.byte_size(numel))
+					.ok_or_else(|| crate::Error::new_with_code(crate::ErrorCode::InvalidArgument, alloc::format!("Shape {shape:?} is invalid or too large")))?
+			)
+		};
+
 		ortsys![
 			unsafe CreateTensorAsOrtValue(
 				allocator.ptr().cast_mut(),
@@ -129,11 +140,13 @@ impl DynTensor {
 		// should do it manually.
 		let memory_info = unsafe { MemoryInfo::from_tensor_value(value_ptr) };
 		#[cfg(not(all(target_family = "wasm", target_os = "unknown")))] // Data is not available at this point with `ort-web`, so this would just instantly fail
-		if memory_info.is_cpu_accessible() && data_type != TensorElementType::String {
+		if memory_info.is_cpu_accessible()
+			&& let Some(data_len) = data_len
+		{
 			let mut buffer_ptr: *mut ort_sys::c_void = ptr::null_mut();
 			ortsys![unsafe GetTensorMutableData(value_ptr.as_ptr(), &mut buffer_ptr)?];
 			if !buffer_ptr.is_null() {
-				unsafe { buffer_ptr.write_bytes(0, data_type.byte_size(shape.num_elements()).expect("infallible")) };
+				unsafe { buffer_ptr.write_bytes(0, data_len) };
 			}
 		}
 
@@ -216,10 +229,10 @@ impl<Type: DefiniteTensorValueTypeMarker + ?Sized> Value<Type> {
 	/// assert_eq!(tensor.memory_info().allocation_device(), AllocationDevice::CPU);
 	///
 	/// # if false {
-	/// # let session = Session::builder(ort::test_util::test_env())?.commit_from_file("tests/data/upsample.onnx")?;
+	/// # let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 	/// let cuda_allocator = Allocator::new(
 	/// 	&session,
-	/// 	MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?
+	/// 	&MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?
 	/// )?;
 	/// let tensor = Tensor::<f32>::new(&cuda_allocator, [1_usize, 3, 224, 224])?;
 	/// assert_eq!(tensor.memory_info().allocation_device(), AllocationDevice::CUDA);
@@ -231,7 +244,8 @@ impl<Type: DefiniteTensorValueTypeMarker + ?Sized> Value<Type> {
 		unsafe { self.inner.memory_info.as_ref().unwrap_unchecked() }
 	}
 
-	/// Returns the size of the tensor's data in bytes, or `None` in the case of string tensors.
+	/// Returns the size of the tensor's data in bytes, or `None` if the shape is invalid or the tensor is a string
+	/// tensor.
 	///
 	/// ```
 	/// # use ort::{memory::{Allocator, AllocatorType, AllocationDevice, MemoryInfo, MemoryType}, session::Session, value::Tensor};
@@ -241,14 +255,9 @@ impl<Type: DefiniteTensorValueTypeMarker + ?Sized> Value<Type> {
 	/// # Ok(())
 	/// # }
 	pub fn size(&self) -> Option<usize> {
-		#[cfg(feature = "api-23")]
-		{
-			let mut size = 0;
-			ortsys![@ort: unsafe GetTensorSizeInBytes(self.ptr(), &mut size) as Result].ok()?;
-			Some(size)
-		}
-		#[cfg(not(feature = "api-23"))]
-		self.data_type().byte_size(self.shape().num_elements())
+		let mut size = 0;
+		ortsys![@ort: unsafe GetTensorSizeInBytes(self.ptr(), &mut size) as Result].ok()?;
+		Some(size)
 	}
 }
 
@@ -350,6 +359,9 @@ impl<T: IntoTensorElementType + Clone + Debug, const N: usize> Index<[i64; N]> f
 
 		let mut out: *mut ort_sys::c_void = ptr::null_mut();
 		ortsys![unsafe TensorAt(self.ptr().cast_mut(), index.as_ptr(), N, &mut out).expect("Failed to index tensor"); nonNull(out)];
+		if T::into_tensor_element_type() == TensorElementType::Bool {
+			assert!(unsafe { *out.cast::<u8>().as_ptr() } < 2, "Boolean tensor contains values other than 0 or 1");
+		}
 		unsafe { out.cast::<T>().as_ref() }
 	}
 }
@@ -361,6 +373,9 @@ impl<T: IntoTensorElementType + Clone + Debug, const N: usize> IndexMut<[i64; N]
 
 		let mut out: *mut ort_sys::c_void = ptr::null_mut();
 		ortsys![unsafe TensorAt(self.ptr_mut(), index.as_ptr(), N, &mut out).expect("Failed to index tensor"); nonNull(out)];
+		if T::into_tensor_element_type() == TensorElementType::Bool {
+			assert!(unsafe { *out.cast::<u8>().as_ptr() } < 2, "Boolean tensor contains values other than 0 or 1");
+		}
 		unsafe { out.cast::<T>().as_mut() }
 	}
 }
@@ -370,16 +385,17 @@ mod tests {
 	use alloc::sync::Arc;
 
 	#[cfg(feature = "ndarray")]
-	use ndarray::{ArcArray1, Array1, CowArray};
+	use ndarray::{ArcArray1, Array1, Array2, ArrayView2, ArrayViewMut2, CowArray, ShapeBuilder};
 
 	use super::{Shape, SymbolicDimensions, Tensor, TensorElementType};
 	use crate::{
+		ErrorCode, Result,
 		memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType},
-		value::{TensorRef, TensorRefMut, ValueType}
+		value::{DynTensor, DynTensorRef, DynTensorValueType, DynValue, TensorRef, TensorRefMut, TensorValueType, ValueType}
 	};
 
 	#[test]
-	fn test_tensor_value() -> crate::Result<()> {
+	fn test_tensor_value() -> Result<()> {
 		let v: Vec<f32> = vec![1., 2., 3., 4., 5.];
 		let value = Tensor::from_array(Array1::from_vec(v.clone()))?;
 		assert_eq!(value.dtype().tensor_type(), Some(TensorElementType::Float32));
@@ -400,7 +416,7 @@ mod tests {
 	}
 
 	#[test]
-	fn test_tensor_from_bad_shapes() -> crate::Result<()> {
+	fn test_tensor_from_bad_shapes() -> Result<()> {
 		let v: Vec<f32> = vec![1., 2., 3., 4., 5.];
 
 		assert!(Tensor::from_array((Vec::<i64>::new(), vec![0.0])).is_ok());
@@ -414,12 +430,12 @@ mod tests {
 	}
 
 	#[test]
-	fn test_tensor_from_raw() -> crate::Result<()> {
+	fn test_tensor_from_raw() -> Result<()> {
 		let mut v: Vec<f32> = vec![1., 2., 3., 4., 5.];
 
 		let value = unsafe {
 			TensorRefMut::<f32>::from_raw(
-				MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::Default)?,
+				&MemoryInfo::new(AllocationDevice::CPU, 0, AllocatorType::Device, MemoryType::Default)?,
 				v.as_mut_ptr().cast(),
 				Shape::new(vec![5i64])
 			)?
@@ -444,11 +460,11 @@ mod tests {
 	}
 
 	#[test]
-	fn test_empty_tensor() -> crate::Result<()> {
-		let value = Tensor::<f32>::new(&Allocator::default(), Shape::empty(0))?;
+	fn test_empty_tensor() -> Result<()> {
+		let value = Tensor::<f32>::new(&Allocator::default(), Shape::scalar())?;
 		let _ = value.try_extract_tensor::<f32>()?;
 
-		let value = Tensor::<f32>::new(&Allocator::default(), Shape::empty(4))?;
+		let value = Tensor::<f32>::new(&Allocator::default(), Shape::zeros(4))?;
 		let _ = value.try_extract_tensor::<f32>()?;
 
 		let value = Tensor::<f32>::new(&Allocator::default(), Shape::new([1, 0, 512]))?;
@@ -459,7 +475,7 @@ mod tests {
 
 	#[test]
 	#[cfg(feature = "ndarray")]
-	fn test_tensor_lifetimes() -> crate::Result<()> {
+	fn test_tensor_lifetimes() -> Result<()> {
 		let v: Vec<f32> = vec![1., 2., 3., 4., 5.];
 
 		let arc1 = ArcArray1::from_vec(v.clone());
@@ -477,7 +493,7 @@ mod tests {
 	}
 
 	#[test]
-	fn test_tensor_raw_lifetimes() -> crate::Result<()> {
+	fn test_tensor_raw_lifetimes() -> Result<()> {
 		let v: Vec<f32> = vec![1., 2., 3., 4., 5.];
 
 		let arc = Arc::new(v.clone().into_boxed_slice());
@@ -491,7 +507,7 @@ mod tests {
 
 	#[test]
 	#[cfg(feature = "ndarray")]
-	fn test_string_tensor_ndarray() -> crate::Result<()> {
+	fn test_string_tensor_ndarray() -> Result<()> {
 		let v = Array1::from_vec(vec!["hello world".to_string(), "こんにちは世界".to_string()]);
 
 		let value = Tensor::from_string_array(v.view())?;
@@ -502,7 +518,7 @@ mod tests {
 	}
 
 	#[test]
-	fn test_string_tensor_raw() -> crate::Result<()> {
+	fn test_string_tensor_raw() -> Result<()> {
 		let v = vec!["hello world".to_string(), "こんにちは世界".to_string()];
 
 		let value = Tensor::from_string_array((vec![v.len() as i64], &*v))?;
@@ -514,7 +530,7 @@ mod tests {
 	}
 
 	#[test]
-	fn test_tensor_raw_inputs() -> crate::Result<()> {
+	fn test_tensor_raw_inputs() -> Result<()> {
 		let v: Vec<f32> = vec![1., 2., 3., 4., 5.];
 
 		let shape = [v.len()];
@@ -532,7 +548,7 @@ mod tests {
 	}
 
 	#[test]
-	fn test_tensor_index() -> crate::Result<()> {
+	fn test_tensor_index() -> Result<()> {
 		let mut tensor = Tensor::new(&Allocator::default(), Shape::new([1, 3, 224, 224]))?;
 
 		tensor[[0, 2, 42, 42]] = 1.0;
@@ -547,6 +563,122 @@ mod tests {
 		assert_eq!(tensor[[0, 1, 223, 223]], -1.0);
 
 		assert_eq!(tensor[[0, 2, 42, 42]], 1.0);
+
+		Ok(())
+	}
+
+	#[test]
+	fn test_tensor_into_dyn_value() -> Result<()> {
+		let tensor = Tensor::from_array(([2_usize], vec![1_u8, 2]))?;
+		let value: DynValue = tensor.clone().into();
+		assert_eq!(value.try_extract_tensor::<u8>()?.1, [1, 2]);
+		let value: DynValue = DynTensor::from(tensor.upcast()).into();
+		assert_eq!(value.try_extract_tensor::<u8>()?.1, [1, 2]);
+
+		Ok(())
+	}
+
+	#[test]
+	fn test_dyn_tensor_new() -> Result<()> {
+		let allocator = Allocator::default();
+		let strings = DynTensor::new(&allocator, TensorElementType::String, [2_usize])?;
+		assert_eq!(strings.try_extract_strings()?.1, ["", ""]);
+
+		let bools = DynTensor::new(&allocator, TensorElementType::Bool, [3_usize])?;
+		assert_eq!(bools.try_extract_tensor::<bool>()?.1, [false; 3]);
+
+		let err = DynTensor::new(&allocator, TensorElementType::Float32, [i64::MAX, i64::MAX]).expect_err("shape should be too large");
+		assert_eq!(err.code(), ErrorCode::InvalidArgument);
+		assert!(DynTensor::new(&allocator, TensorElementType::Float32, [-1_i64]).is_err());
+
+		Ok(())
+	}
+
+	#[test]
+	fn test_value_ref_casts() -> Result<()> {
+		let mut tensor = Tensor::from_array(([2_usize], vec![1.0_f32, 2.0]))?;
+
+		let err = tensor
+			.view()
+			.into_dyn()
+			.downcast::<TensorValueType<i64>>()
+			.expect_err("not an i64 tensor");
+		assert!(err.message().starts_with("Cannot downcast &"), "{err}");
+		let err = tensor
+			.view_mut()
+			.into_dyn()
+			.downcast::<TensorValueType<i64>>()
+			.expect_err("not an i64 tensor");
+		assert!(err.message().starts_with("Cannot downcast &mut"), "{err}");
+
+		assert!(tensor.view().try_upgrade().is_err());
+		assert!(tensor.view_mut().try_upgrade().is_err());
+
+		let view_mut = tensor.view_mut().into_dyn().downcast::<DynTensorValueType>()?;
+		let view: DynTensorRef<'_> = view_mut.into();
+		assert_eq!(view.try_extract_tensor::<f32>()?.1, [1.0, 2.0]);
+
+		Ok(())
+	}
+
+	#[test]
+	#[cfg(feature = "ndarray")]
+	fn test_tensor_from_ndarray_layouts() -> Result<()> {
+		let data = Array2::from_shape_vec((2, 3), vec![1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0]).expect("");
+
+		let transposed = data.t().to_owned();
+		assert!(!transposed.is_standard_layout());
+		let tensor = Tensor::from_array(transposed)?;
+		assert_eq!(&**tensor.shape(), [3, 2]);
+		assert_eq!(tensor.extract_tensor().1, [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+
+		let fortran = Array2::<f32>::zeros((2, 2).f());
+		assert!(Tensor::from_array(fortran)?.extract_tensor().1.iter().all(|x| *x == 0.0));
+
+		assert!(TensorRef::from_array_view(data.t()).is_err());
+		let strided: ArrayView2<'_, f32> = data.slice(ndarray::s![.., ..;2]);
+		assert!(TensorRef::from_array_view(strided).is_err());
+		assert!(TensorRef::from_array_view(&data)?.extract_tensor().1.len() == 6);
+
+		let mut data = data;
+		assert_eq!(TensorRef::from_array_view(&mut data)?.extract_tensor().1.len(), 6);
+		{
+			let view: ArrayViewMut2<'_, f32> = data.view_mut();
+			assert_eq!(TensorRef::from_array_view(view)?.extract_tensor().1.len(), 6);
+		}
+		{
+			let mut tensor = TensorRefMut::from_array_view_mut(&mut data)?;
+			tensor.extract_tensor_mut().1[0] = 100.0;
+		}
+		{
+			let mut tensor = TensorRefMut::from_array_view_mut(data.view_mut())?;
+			tensor.extract_tensor_mut().1[1] = 200.0;
+		}
+		assert_eq!(data[[0, 0]], 100.0);
+		assert_eq!(data[[0, 1]], 200.0);
+
+		let mut transposed = data.view_mut().reversed_axes();
+		assert!(TensorRefMut::from_array_view_mut(transposed.view_mut()).is_err());
+		Ok(())
+	}
+
+	#[test]
+	fn test_tensor_from_raw_slices() -> Result<()> {
+		let mut v = vec![1_i32, 2, 3, 4];
+		assert_eq!(TensorRef::from_array_view(([4_usize], v.as_mut_slice()))?.extract_tensor().1, [1, 2, 3, 4]);
+		{
+			let mut tensor = TensorRefMut::from_array_view_mut(([2_usize, 2], v.as_mut_slice()))?;
+			tensor.extract_tensor_mut().1[3] = 40;
+		}
+		assert_eq!(v[3], 40);
+		assert!(TensorRefMut::from_array_view_mut(([3_usize], v.as_mut_slice())).is_err());
+
+		let arc: Arc<[i32]> = Arc::from(v.clone());
+		assert_eq!(TensorRef::from_array_view(([4_usize], arc))?.extract_tensor().1, [1, 2, 3, 40]);
+
+		let scalar = Tensor::from_array(((), vec![7_i32]))?;
+		assert_eq!(scalar.shape().len(), 0);
+		assert!(Tensor::from_array(((), vec![1_i32, 2])).is_err());
 
 		Ok(())
 	}

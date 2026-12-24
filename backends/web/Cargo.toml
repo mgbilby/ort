@@ -4,7 +4,7 @@ resolver = "3"
 [package]
 name = "ort-web"
 description = "ONNX Runtime on the web 🌐 - An alternative backend for ort"
-version = "0.4.0+1.30"
+version = "0.5.0+1.30"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT OR Apache-2.0"
@@ -12,10 +12,7 @@ repository = "https://github.com/pykeio/ort"
 homepage = "https://ort.pyke.io/backends/web"
 keywords = [ "machine-learning", "ai", "ml", "web", "wasm" ]
 categories = [ "algorithms", "mathematics", "science", "web-programming", "wasm" ]
-authors = [
-	"pyke.io <contact@pyke.io>"
-]
-include = [ "*.rs", "/*.js" ]
+include = [ "*.rs", "/*.js", "!/tests/*.rs" ]
 
 [lib]
 name = "ort_web"
@@ -29,6 +26,10 @@ serde = { version = "1.0", features = [ "derive" ] }
 serde-wasm-bindgen = "0.6"
 wasm-bindgen = "0.2.110"
 wasm-bindgen-futures = "0.4"
+
+[dev-dependencies]
+anyhow = "1"
+wasm-bindgen-test = "0.3"
 
 [dependencies.web-sys]
 version = "0.3.87"

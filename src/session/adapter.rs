@@ -17,10 +17,10 @@ pub(crate) struct AdapterInner {
 
 impl AsPointer for AdapterInner {
 	type Sys = ort_sys::OrtLoraAdapter;
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.ptr.as_ptr()
 	}
+	private_impl!();
 }
 
 impl Drop for AdapterInner {
@@ -57,8 +57,7 @@ impl Drop for AdapterInner {
 /// ```
 /// # use ort::{session::{Adapter, RunOptions, Session}, value::Tensor};
 /// # fn main() -> ort::Result<()> {
-/// # let env = ort::test_util::test_env().clone();
-/// let mut model = Session::builder(&env)?.commit_from_file("tests/data/lora_model.onnx")?;
+/// let mut model = Session::builder()?.commit_from_file("tests/data/lora_model.onnx")?;
 /// let lora = Adapter::from_file("tests/data/adapter.orl", None)?;
 ///
 /// let mut run_options = RunOptions::new()?;
@@ -74,8 +73,7 @@ impl Drop for AdapterInner {
 /// ```
 /// # use ort::{session::{Adapter, RunOptions, Session}, value::Tensor};
 /// # fn main() -> ort::Result<()> {
-/// # let env = ort::test_util::test_env().clone();
-/// let mut model = Session::builder(&env)?.commit_from_file("tests/data/lora_model.onnx")?;
+/// let mut model = Session::builder()?.commit_from_file("tests/data/lora_model.onnx")?;
 ///
 /// // Load our parameters from disk somehow
 /// let param_a = Tensor::<f32>::from_array(([4, 1], vec![3., 4., 5., 6.]))?;
@@ -95,7 +93,6 @@ impl Drop for AdapterInner {
 /// session run.
 ///
 /// [`RunOptions::add_adapter`]: crate::session::RunOptions::add_adapter
-#[cfg_attr(docsrs, doc(cfg(feature = "api-20")))]
 #[derive(Debug, Clone)]
 pub struct Adapter {
 	pub(crate) inner: Arc<AdapterInner>
@@ -115,19 +112,9 @@ impl Adapter {
 	/// # 	value::Tensor
 	/// # };
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
-	/// let mut model = Session::builder(&env)?
-	/// 	.with_execution_providers([
-	/// 		#[cfg(feature = "cuda")]
-	/// 		ep::CUDA::default().build()
-	/// 	])?
-	/// 	.commit_from_file("tests/data/lora_model.onnx")?;
+	/// let mut model = Session::builder()?.commit_from_file("tests/data/lora_model.onnx")?;
 	///
-	/// let allocator = model.allocator();
-	/// let lora = Adapter::from_file(
-	/// 	"tests/data/adapter.orl",
-	/// 	if allocator.memory_info().device_type() == DeviceType::CPU { None } else { Some(&allocator) }
-	/// )?;
+	/// let lora = Adapter::from_file("tests/data/adapter.orl", None)?;
 	///
 	/// let mut run_options = RunOptions::new()?;
 	/// run_options.add_adapter(&lora)?;
@@ -167,20 +154,10 @@ impl Adapter {
 	/// # 	value::Tensor
 	/// # };
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
-	/// let mut model = Session::builder(&env)?
-	/// 	.with_execution_providers([
-	/// 		#[cfg(feature = "cuda")]
-	/// 		ep::CUDA::default().build()
-	/// 	])?
-	/// 	.commit_from_file("tests/data/lora_model.onnx")?;
+	/// let mut model = Session::builder()?.commit_from_file("tests/data/lora_model.onnx")?;
 	///
 	/// let bytes = std::fs::read("tests/data/adapter.orl").unwrap();
-	/// let allocator = model.allocator();
-	/// let lora = Adapter::from_memory(
-	/// 	&bytes,
-	/// 	if allocator.memory_info().device_type() == DeviceType::CPU { None } else { Some(&allocator) }
-	/// )?;
+	/// let lora = Adapter::from_memory(&bytes, None)?;
 	///
 	/// let mut run_options = RunOptions::new()?;
 	/// run_options.add_adapter(&lora)?;
@@ -206,18 +183,19 @@ impl Adapter {
 
 impl AsPointer for Adapter {
 	type Sys = ort_sys::OrtLoraAdapter;
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.inner.ptr()
 	}
+	private_impl!();
 }
 
 #[cfg(test)]
 mod tests {
 	use super::Adapter;
+	#[cfg(feature = "std")]
+	use crate::memory::Allocator;
 	use crate::{
 		session::{RunOptions, Session},
-		test_util::test_env,
 		value::Tensor
 	};
 
@@ -225,7 +203,7 @@ mod tests {
 	#[cfg(feature = "std")]
 	fn test_lora() -> crate::Result<()> {
 		let model = std::fs::read("tests/data/lora_model.onnx").expect("");
-		let mut session = Session::builder(test_env())?.commit_from_memory(&model)?;
+		let session = Session::builder()?.commit_from_memory(&model)?;
 		let lora = Adapter::from_file("tests/data/adapter.orl", None)?;
 
 		let mut run_options = RunOptions::new()?;
@@ -248,7 +226,7 @@ mod tests {
 	#[test]
 	fn test_lora_from_memory() -> crate::Result<()> {
 		let model = std::fs::read("tests/data/lora_model.onnx").expect("");
-		let mut session = Session::builder(test_env())?.commit_from_memory(&model)?;
+		let session = Session::builder()?.commit_from_memory(&model)?;
 
 		let lora_bytes = std::fs::read("tests/data/adapter.orl").expect("");
 		let lora = Adapter::from_memory(&lora_bytes, None)?;
@@ -268,6 +246,20 @@ mod tests {
 		assert_eq!(output[2], 198.0);
 		assert_eq!(output[3], 220.0);
 
+		Ok(())
+	}
+
+	#[test]
+	#[cfg(feature = "std")]
+	fn test_lora_bad_inputs() -> crate::Result<()> {
+		let _ = ort::init().commit();
+
+		assert!(Adapter::from_file("tests/data/adapter.orl", Some(&Allocator::default())).is_err());
+		let lora_bytes = std::fs::read("tests/data/adapter.orl").expect("");
+		assert!(Adapter::from_memory(&lora_bytes, Some(&Allocator::default())).is_err());
+
+		assert!(Adapter::from_file("tests/data/does_not_exist.orl", None).is_err());
+		assert!(Adapter::from_memory(b"qwertyuiop", None).is_err());
 		Ok(())
 	}
 }

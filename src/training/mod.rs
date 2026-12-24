@@ -12,8 +12,7 @@ use crate::{
 	AsPointer, Error, Result,
 	memory::Allocator,
 	ortsys,
-	session::{NoSelectedOutputs, RunOptions},
-	util::with_cstr,
+	util::{c_enum, run_on_drop, with_cstr},
 	value::{DynTensor, Value, ValueType, ValueTypeMarker, r#type::extract_data_type_from_tensor_info}
 };
 
@@ -106,30 +105,31 @@ impl Checkpoint {
 		})
 	}
 
-	pub fn get_property(&self, name: impl AsRef<str>) -> Option<Property> {
+	pub fn get_property(&self, name: impl AsRef<str>) -> Result<Option<Property>> {
 		let allocator = Allocator::default();
 
 		let (property_type, property_value) = with_cstr(name.as_ref().as_bytes(), &|name| {
-			let mut property_type: ort_sys::OrtPropertyType = ort_sys::OrtPropertyType::OrtIntProperty;
+			let mut property_type = c_enum::Out::new(ort_sys::OrtPropertyType::OrtIntProperty);
 			let mut property_value: *const () = ptr::null();
 			ortsys![@training: unsafe GetProperty(
 				self.ptr.as_ptr(),
 				name.as_ptr(),
 				allocator.ptr().cast_mut(),
-				&mut property_type,
+				property_type.as_mut_ptr(),
 				&mut property_value
 			)?];
-			Ok((property_type, property_value))
-		})
-		.ok()?;
+			Ok((property_type.get(), property_value))
+		})?;
+		let _guard = run_on_drop(|| unsafe { allocator.free(property_value.cast_mut()) });
 
-		let property = match property_type {
-			ort_sys::OrtPropertyType::OrtIntProperty => Property::Int(unsafe { *property_value.cast::<i64>() }),
-			ort_sys::OrtPropertyType::OrtFloatProperty => Property::Float(unsafe { *property_value.cast::<f32>() }),
-			ort_sys::OrtPropertyType::OrtStringProperty => Property::String(unsafe { CStr::from_ptr(property_value.cast::<c_char>()) }.to_string_lossy().into())
-		};
-		unsafe { allocator.free(property_value.cast_mut()) };
-		Some(property)
+		Ok(match property_type {
+			Some(ort_sys::OrtPropertyType::OrtIntProperty) => Some(Property::Int(unsafe { *property_value.cast::<i64>() })),
+			Some(ort_sys::OrtPropertyType::OrtFloatProperty) => Some(Property::Float(unsafe { *property_value.cast::<f32>() })),
+			Some(ort_sys::OrtPropertyType::OrtStringProperty) => {
+				Some(Property::String(unsafe { CStr::from_ptr(property_value.cast::<c_char>()) }.to_string_lossy().into()))
+			}
+			None => None
+		})
 	}
 
 	pub fn get_parameter(&self, name: impl AsRef<str>, allocator: &Allocator) -> Result<DynTensor> {
@@ -162,6 +162,7 @@ impl Checkpoint {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Property {
 	Int(i64),
 	Float(f32),
@@ -191,10 +192,10 @@ impl From<String> for Property {
 
 impl AsPointer for Checkpoint {
 	type Sys = ort_sys::OrtCheckpointState;
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.ptr.as_ptr()
 	}
+	private_impl!();
 }
 
 impl Drop for Checkpoint {
@@ -256,11 +257,6 @@ impl Optimizer<'_> {
 
 	pub fn step(&mut self) -> Result<()> {
 		ortsys![@training: unsafe OptimizerStep(self.session.as_ptr(), ptr::null_mut())?];
-		Ok(())
-	}
-
-	pub fn step_with_options(&mut self, options: RunOptions<NoSelectedOutputs>) -> Result<()> {
-		ortsys![@training: unsafe OptimizerStep(self.session.as_ptr(), options.ptr())?];
 		Ok(())
 	}
 

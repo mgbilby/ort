@@ -39,8 +39,7 @@ pub enum DeviceFilter {
 /// ```no_run
 /// # use ort::{ep, session::Session};
 /// # fn main() -> ort::Result<()> {
-/// # let env = ort::test_util::test_env().clone();
-/// let session = Session::builder(&env)?
+/// let session = Session::builder()?
 /// 	.with_execution_providers([ep::DirectML::default().build()])?
 /// 	.with_dimension_override("batch", 1)?
 /// 	.with_dimension_override("seq_len", 512)?
@@ -112,6 +111,8 @@ impl ExecutionProvider for DirectML {
 			unsafe { Error::result_from_status((api.SessionOptionsAppendExecutionProvider_DML2)(session_builder.ptr_mut(), &device_options)) }?;
 		}
 
+		session_builder.record_execution_provider(false);
+
 		Ok(())
 	}
 }
@@ -168,10 +169,10 @@ impl Deref for DMLResource {
 
 impl AsPointer for DMLResource {
 	type Sys = ();
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.0.cast()
 	}
+	private_impl!();
 }
 
 impl Drop for DMLResource {

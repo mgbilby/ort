@@ -7,7 +7,6 @@ use std::{
 use kdam::BarExt;
 use ort::{
 	ep,
-	memory::Allocator,
 	session::{Session, builder::SessionBuilder},
 	training::{Checkpoint, Trainer},
 	value::{Tensor, TensorRef}
@@ -31,15 +30,14 @@ fn main() -> ort::Result<()> {
 		.with(tracing_subscriber::fmt::layer())
 		.init();
 
-	// Create our environment, registering EPs based on feature flags; you can also simply do `ort::init().build()?`
-	let env = common::get_env()?;
+	// Register EPs based on feature flags - this isn't crucial for usage and can be removed.
+	common::init()?;
 
 	kdam::term::init(true);
 	let _ = kdam::term::hide_cursor();
 
-	let trainer = Trainer::new(
-		SessionBuilder::new(&env)?.with_execution_providers([ep::CUDA::default().build()])?,
-		Allocator::default(),
+	let mut trainer = Trainer::new(
+		SessionBuilder::new()?,
 		Checkpoint::load("tools/train-data/mini-clm/checkpoint")?,
 		"tools/train-data/mini-clm/training_model.onnx",
 		"tools/train-data/mini-clm/eval_model.onnx",
@@ -56,8 +54,7 @@ fn main() -> ort::Result<()> {
 	)
 	.unwrap();
 
-	let mut optimizer = trainer.optimizer();
-	optimizer.set_lr(7e-5)?;
+	trainer.optimizer().set_lr(7e-5)?;
 
 	let mut dataset = File::open("train-clm-dataset.bin").unwrap();
 	let file_size = dataset.metadata().unwrap().len();
@@ -97,8 +94,9 @@ fn main() -> ort::Result<()> {
 		let inputs = Tensor::from_array(([BATCH_SIZE, SEQUENCE_LENGTH], input_buffer.iter().map(|c| *c as i64).collect::<Vec<i64>>()))?;
 		let labels = Tensor::from_array(([BATCH_SIZE * SEQUENCE_LENGTH], label_buffer.iter().map(|c| *c as i64).collect::<Vec<i64>>()))?;
 
-		let outputs = trainer.step(ort::inputs![inputs], ort::inputs![labels])?;
+		let outputs = trainer.step(ort::inputs![inputs, labels])?;
 		let loss = outputs[0].try_extract_scalar::<f32>()?;
+		drop(outputs);
 		pb.set_postfix(format!("loss={loss:.3}"));
 		pb.update(1).unwrap();
 		if loss.is_nan() {
@@ -115,7 +113,7 @@ fn main() -> ort::Result<()> {
 
 	trainer.export("trained-clm.onnx", ["probs"])?;
 
-	let mut session = Session::builder(&env)?.commit_from_file("trained-clm.onnx")?;
+	let session = Session::builder()?.commit_from_file("trained-clm.onnx")?;
 
 	let mut stdout = std::io::stdout();
 

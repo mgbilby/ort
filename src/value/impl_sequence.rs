@@ -14,6 +14,8 @@ use crate::{
 	value::{DynValue, ValueFlags}
 };
 
+pub(crate) struct SequenceBacking(pub(crate) Vec<Arc<ValueInner>>);
+
 pub trait SequenceValueTypeMarker: ValueTypeMarker {
 	private_trait!();
 }
@@ -137,12 +139,13 @@ impl<T: ValueTypeMarker + DowncastableTarget + Debug + Sized + 'static> Value<Se
 			inner: ValueInner::new(
 				value_ptr,
 				// 1. `CreateValue` enforces that we have at least 1 value
-				// 2. `CreateValue` internally uses the first value to determine the element type, so we do the same here
+				// 2. `CreateValue` internally uses the first value to determine the element type, so we do the same
+				//    here
 				ValueType::Sequence(Box::new(values[0].inner.dtype.clone())),
 				None,
 				None,
 				ValueFlags::DROP | ValueFlags::UPGRADABLE,
-				Some(Box::new(values))
+				Some(Box::new(SequenceBacking(values.into_iter().map(|x| x.inner).collect())))
 			),
 			_markers: PhantomData
 		})
@@ -240,15 +243,10 @@ impl<T: ValueTypeMarker + DowncastableTarget + Debug + Sized> IntoIterator for V
 
 #[cfg(test)]
 mod tests {
-	use crate::{
-		test_util::test_env,
-		value::{Sequence, Shape, Tensor}
-	};
+	use crate::value::{Sequence, Shape, Tensor};
 
 	#[test]
 	fn test_sequence_basic() -> crate::Result<()> {
-		let _env = test_env();
-
 		let tensor1 = Tensor::from_array((Shape::new([5]), vec![1i32, 2, 3, 4, 5]))?;
 		let tensor2 = Tensor::from_array((Shape::new([5]), vec![5i32, 4, 3, 2, 1]))?;
 		let tensor3 = Tensor::from_array((Shape::new([5]), vec![10i32, 2, 30, 4, 50]))?;

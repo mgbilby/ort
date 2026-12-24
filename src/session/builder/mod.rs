@@ -10,38 +10,15 @@ use core::{
 use smallvec::SmallVec;
 
 use crate::{
-	AsPointer, Error, environment::Environment, error::Result, logging::LoggerFunction, memory::MemoryInfo, operator::OperatorDomain, ortsys, util::with_cstr,
-	value::DynValue
+	AsPointer, environment::Environment, error::Result, logging::Logger, memory::MemoryInfo, operator::OperatorDomain, ortsys, util::with_cstr, value::DynValue
 };
 
-#[cfg(feature = "api-22")]
-#[cfg_attr(docsrs, doc(cfg(feature = "api-22")))]
 mod editable;
 mod impl_commit;
 mod impl_config_keys;
 mod impl_options;
 
-#[cfg(feature = "api-22")]
-#[cfg_attr(docsrs, doc(cfg(feature = "api-22")))]
-pub use self::editable::*;
-pub use self::{impl_config_keys::GqaValueLayout, impl_options::*};
-
-/// `Result` type returned by [`SessionBuilder`] methods.
-///
-/// This type supports [error recovery](Error::recover):
-/// ```
-/// # use ort::session::{builder::GraphOptimizationLevel, Session};
-/// # fn main() -> ort::Result<()> {
-/// # let env = ort::test_util::test_env().clone();
-/// let session = Session::builder(&env)?
-/// 	.with_optimization_level(GraphOptimizationLevel::All)
-/// 	// Optimization isn't enabled in minimal builds of ONNX Runtime, so it throws an error. We can just ignore it.
-/// 	.unwrap_or_else(|e| e.recover())
-/// 	.commit_from_file("tests/data/upsample.onnx")?;
-/// # Ok(())
-/// # }
-/// ```
-pub type BuilderResult = Result<SessionBuilder, Error<SessionBuilder>>;
+pub use self::{editable::*, impl_config_keys::GqaValueLayout, impl_options::*};
 
 /// Creates a session using the builder pattern.
 ///
@@ -52,8 +29,7 @@ pub type BuilderResult = Result<SessionBuilder, Error<SessionBuilder>>;
 /// ```
 /// # use ort::session::{builder::GraphOptimizationLevel, Session};
 /// # fn main() -> ort::Result<()> {
-/// # let env = ort::test_util::test_env().clone();
-/// let session = Session::builder(&env)?
+/// let session = Session::builder()?
 /// 	.with_optimization_level(GraphOptimizationLevel::Level1)?
 /// 	.with_intra_threads(1)?
 /// 	.commit_from_file("tests/data/upsample.onnx")?;
@@ -64,16 +40,18 @@ pub type BuilderResult = Result<SessionBuilder, Error<SessionBuilder>>;
 /// [`Session`]: crate::session::Session
 pub struct SessionBuilder {
 	session_options_ptr: Arc<SessionOptionsPointer>,
-	memory_info: Option<Arc<MemoryInfo<'static>>>,
 	operator_domains: SmallVec<[Arc<OperatorDomain>; 1]>,
+	has_operator_libraries: bool,
 	initializers: Vec<Arc<DynValue>>,
 	external_initializer_buffers: Vec<Arc<[u8]>>,
 	prepacked_weights: Option<PrepackedWeights>,
-	thread_manager: Option<Arc<dyn Any>>,
-	logger: Option<Arc<LoggerFunction>>,
+	thread_manager: Option<Arc<dyn Any + Send + Sync>>,
+	model_extras: Vec<Arc<dyn Any + Send + Sync>>,
+	logger: Option<Arc<Arc<dyn Logger>>>,
 	no_global_thread_pool: bool,
 	no_env_eps: bool,
-	pub(crate) environment: Environment
+	pub(crate) exclusive_runs: bool,
+	pub(crate) environment: Arc<Environment>
 }
 
 impl Clone for SessionBuilder {
@@ -86,15 +64,17 @@ impl Clone for SessionBuilder {
 		];
 		Self {
 			session_options_ptr: Arc::new(SessionOptionsPointer::new(session_options_ptr)),
-			memory_info: self.memory_info.clone(),
 			operator_domains: self.operator_domains.clone(),
+			has_operator_libraries: self.has_operator_libraries,
 			initializers: self.initializers.clone(),
 			external_initializer_buffers: self.external_initializer_buffers.clone(),
 			prepacked_weights: self.prepacked_weights.clone(),
 			thread_manager: self.thread_manager.clone(),
+			model_extras: self.model_extras.clone(),
 			logger: self.logger.clone(),
 			no_global_thread_pool: self.no_global_thread_pool,
 			no_env_eps: self.no_env_eps,
+			exclusive_runs: self.exclusive_runs,
 			environment: self.environment.clone()
 		}
 	}
@@ -106,34 +86,33 @@ impl SessionBuilder {
 	/// ```
 	/// # use ort::session::{builder::GraphOptimizationLevel, Session};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
-	/// let session = Session::builder(&env)?
+	/// let session = Session::builder()?
 	/// 	.with_optimization_level(GraphOptimizationLevel::Level1)?
 	/// 	.with_intra_threads(1)?
 	/// 	.commit_from_file("tests/data/upsample.onnx")?;
 	/// # Ok(())
 	/// # }
 	/// ```
-	pub fn new(environment: &Environment) -> Result<Self> {
+	pub fn new() -> Result<Self> {
+		let environment = Environment::current()?;
+
 		let mut session_options_ptr: *mut ort_sys::OrtSessionOptions = ptr::null_mut();
 		ortsys![unsafe CreateSessionOptions(&mut session_options_ptr)?; nonNull(session_options_ptr)];
 
-		// target on-device usage; prefer efficiency by default
-		#[cfg(feature = "api-22")]
-		let _ = ortsys![@ort: unsafe SessionOptionsSetEpSelectionPolicy(session_options_ptr.as_ptr(), AutoDevicePolicy::MaxEfficiency.into()) as Result];
-
 		Ok(Self {
 			session_options_ptr: Arc::new(SessionOptionsPointer::new(session_options_ptr)),
-			memory_info: None,
 			operator_domains: SmallVec::new(),
+			has_operator_libraries: false,
 			initializers: Vec::new(),
 			external_initializer_buffers: Vec::new(),
 			prepacked_weights: None,
 			thread_manager: None,
+			model_extras: Vec::new(),
 			logger: None,
 			no_global_thread_pool: false,
 			no_env_eps: false,
-			environment: environment.clone()
+			exclusive_runs: false,
+			environment
 		})
 	}
 
@@ -148,16 +127,18 @@ impl SessionBuilder {
 		})
 	}
 
+	pub(crate) fn record_execution_provider(&mut self, supports_concurrent_run: bool) {
+		self.exclusive_runs |= !supports_concurrent_run;
+	}
+
 	/// Creates a signaler that can be used from another thread to cancel any in-progress commits.
 	///
 	/// ```
 	/// # use ort::session::{builder::GraphOptimizationLevel, Session};
 	/// # use std::{thread, time::Duration};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
-	/// let mut builder = Session::builder(&env)?
-	/// 	.with_optimization_level(GraphOptimizationLevel::Level1)?
-	/// 	.with_intra_threads(1)?;
+	/// let mut builder = Session::builder()?;
+	/// builder.with_optimization_level(GraphOptimizationLevel::Level1)?.with_intra_threads(1)?;
 	///
 	/// let canceler = builder.canceler();
 	/// thread::spawn(move || {
@@ -170,43 +151,34 @@ impl SessionBuilder {
 	/// # Ok(())
 	/// # }
 	/// ```
-	#[cfg(feature = "api-22")]
-	#[cfg_attr(docsrs, doc(cfg(feature = "api-22")))]
 	pub fn canceler(&self) -> LoadCanceler {
 		LoadCanceler(Arc::downgrade(&self.session_options_ptr))
 	}
 
 	/// Adds a custom configuration entry to the session.
-	pub fn with_config_entry(mut self, key: impl AsRef<str>, value: impl AsRef<str>) -> BuilderResult {
-		match self.add_config_entry(key.as_ref(), value.as_ref()) {
-			Ok(()) => Ok(self),
-			Err(e) => Err(e.with_recover(self))
-		}
+	pub fn with_config_entry(&mut self, key: impl AsRef<str>, value: impl AsRef<str>) -> Result<&mut Self> {
+		self.add_config_entry(key.as_ref(), value.as_ref())?;
+		Ok(self)
 	}
 }
 
 impl AsPointer for SessionBuilder {
 	type Sys = ort_sys::OrtSessionOptions;
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.session_options_ptr.as_ptr()
 	}
+	private_impl!();
 }
 
 /// A handle which can be used to remotely terminate an in-progress session load.
 ///
 /// See [`SessionBuilder::canceler`].
 #[derive(Debug, Clone)]
-#[cfg(feature = "api-22")]
-#[cfg_attr(docsrs, doc(cfg(feature = "api-22")))]
 pub struct LoadCanceler(Weak<SessionOptionsPointer>);
 
-#[cfg(feature = "api-22")]
 unsafe impl Send for LoadCanceler {}
-#[cfg(feature = "api-22")]
 unsafe impl Sync for LoadCanceler {}
 
-#[cfg(feature = "api-22")]
 impl LoadCanceler {
 	/// Cancels any active session commits.
 	///
@@ -214,10 +186,8 @@ impl LoadCanceler {
 	/// # use ort::session::{builder::GraphOptimizationLevel, Session};
 	/// # use std::{thread, time::Duration};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
-	/// let mut builder = Session::builder(&env)?
-	/// 	.with_optimization_level(GraphOptimizationLevel::Level1)?
-	/// 	.with_intra_threads(1)?;
+	/// let mut builder = Session::builder()?;
+	/// builder.with_optimization_level(GraphOptimizationLevel::Level1)?.with_intra_threads(1)?;
 	///
 	/// let canceler = builder.canceler();
 	/// thread::spawn(move || {
@@ -230,8 +200,6 @@ impl LoadCanceler {
 	/// # Ok(())
 	/// # }
 	/// ```
-	#[cfg(feature = "api-22")]
-	#[cfg_attr(docsrs, doc(cfg(feature = "api-22")))]
 	pub fn cancel(&self) -> Result<()> {
 		if let Some(ptr) = self.0.upgrade() {
 			ortsys![unsafe SessionOptionsSetLoadCancellationFlag(ptr.as_ptr(), true)?];
@@ -270,17 +238,27 @@ mod tests {
 	use core::sync::atomic::{AtomicBool, Ordering};
 
 	use super::SessionBuilder;
-	use crate::{AsPointer, ortsys, test_util::test_env};
+	use crate::{
+		AsPointer,
+		logging::{LogLevel, LogRecord, Logger},
+		ortsys
+	};
 
 	#[test]
 	fn test_session_builder_clone() -> crate::Result<()> {
-		let was_called = Arc::new(AtomicBool::new(false));
-		let builder = SessionBuilder::new(test_env())?.with_logger(Arc::new({
-			let was_called = Arc::clone(&was_called);
-			move |_level: crate::logging::LogLevel, _category: &str, _id: &str, _code_location: &str, _message: &str| {
-				was_called.store(true, Ordering::Release);
+		struct TestLogger(Arc<AtomicBool>);
+		impl Logger for TestLogger {
+			fn level(&self) -> LogLevel {
+				LogLevel::Verbose
 			}
-		}))?;
+			fn log(&self, _: &LogRecord<'_>) {
+				self.0.store(true, Ordering::Release);
+			}
+		}
+
+		let was_called = Arc::new(AtomicBool::new(false));
+		let mut builder = SessionBuilder::new()?;
+		builder.with_logger(TestLogger(Arc::clone(&was_called)))?;
 		let mut builder2 = builder.clone();
 		drop(builder);
 		let _session = builder2.commit_from_file("tests/data/upsample.onnx")?;
@@ -291,7 +269,7 @@ mod tests {
 	#[test]
 	fn test_commit_from_memory_directly_turns_zero_copy_off() -> crate::Result<()> {
 		let model = std::fs::read("tests/data/upsample.ort").expect("failed to read model");
-		let mut builder = SessionBuilder::new(test_env())?;
+		let mut builder = SessionBuilder::new()?;
 		let _session = builder.commit_from_memory_directly(&model)?;
 
 		let mut value = [0u8; 2];

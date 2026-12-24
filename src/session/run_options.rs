@@ -1,6 +1,9 @@
-#[cfg(feature = "api-23")]
-use alloc::string::ToString;
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{
+	format,
+	string::{String, ToString},
+	sync::Arc,
+	vec::Vec
+};
 use core::{
 	ffi::{CStr, c_char, c_int},
 	marker::PhantomData,
@@ -10,16 +13,17 @@ use core::{
 
 use smallvec::SmallVec;
 
-#[cfg(feature = "api-20")]
-use crate::session::adapter::{Adapter, AdapterInner};
 use crate::{
-	AsPointer,
+	AsPointer, Error, ErrorCode,
 	error::Result,
 	logging::LogLevel,
 	ortsys,
-	session::Outlet,
+	session::{
+		Outlet,
+		adapter::{Adapter, AdapterInner}
+	},
 	util::{MiniMap, STACK_SESSION_OUTPUTS, with_cstr},
-	value::{DynValue, Value, ValueTypeMarker}
+	value::{DefiniteTensorValueTypeMarker, DynValue, Value}
 };
 
 /// Allows selecting/deselecting/preallocating the outputs of a [`Session`] inference call.
@@ -28,8 +32,7 @@ use crate::{
 /// # use std::sync::Arc;
 /// # use ort::{session::{Session, RunOptions, OutputSelector}, memory::Allocator, value::Tensor};
 /// # fn main() -> ort::Result<()> {
-/// # let env = ort::test_util::test_env().clone();
-/// let mut session = Session::builder(&env)?.commit_from_file("tests/data/upsample.onnx")?;
+/// let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 /// let input = Tensor::<f32>::new(&Allocator::default(), [1_usize, 64, 64, 3])?;
 ///
 /// let output0 = session.outputs()[0].name();
@@ -37,9 +40,9 @@ use crate::{
 /// 	// Disable all outputs...
 /// 	OutputSelector::no_default()
 /// 		// except for the first one...
-/// 		.with(output0)
+/// 		.with(output0.clone())
 /// 		// and since this is a 2x upsampler model, pre-allocate the output to be twice as large.
-/// 		.preallocate(output0, Tensor::<f32>::new(&Allocator::default(), [1_usize, 128, 128, 3])?)
+/// 		.preallocate(output0.clone(), Tensor::<f32>::new(&Allocator::default(), [1_usize, 128, 128, 3])?)
 /// );
 ///
 /// // `outputs[0]` will be the tensor we just pre-allocated.
@@ -52,9 +55,9 @@ use crate::{
 #[derive(Debug)]
 pub struct OutputSelector {
 	use_defaults: bool,
-	default_blocklist: Vec<String>,
-	allowlist: Vec<String>,
-	preallocated_outputs: MiniMap<String, Value>
+	default_blocklist: Vec<Arc<str>>,
+	allowlist: Vec<Arc<str>>,
+	preallocated_outputs: MiniMap<Arc<str>, Value, 0>
 }
 
 impl Default for OutputSelector {
@@ -81,14 +84,14 @@ impl OutputSelector {
 	}
 
 	/// Mark the output specified by the `name` for inclusion.
-	pub fn with(mut self, name: impl Into<String>) -> Self {
+	pub fn with(mut self, name: impl Into<Arc<str>>) -> Self {
 		self.allowlist.push(name.into());
 		self
 	}
 
 	/// Mark the output specified by `name` to be **excluded**. ONNX Runtime may prune some of the output node's
 	/// ancestor nodes.
-	pub fn without(mut self, name: impl Into<String>) -> Self {
+	pub fn without(mut self, name: impl Into<Arc<str>>) -> Self {
 		self.default_blocklist.push(name.into());
 		self
 	}
@@ -101,6 +104,10 @@ impl OutputSelector {
 	/// if you use the same `RunOptions` across multiple runs with a preallocated value, the preallocated value will be
 	/// overwritten upon each run.
 	///
+	/// Since the value is overwritten, the output returned for it by one run has to be dropped before the next run can
+	/// start; a run returns an error if the output of a previous run hasn't dropped. To hold onto the contents of an
+	/// output for longer, [clone](crate::value::Tensor::clone) it.
+	///
 	/// This can improve performance if the size and type of the output is known, and does not change between runs, i.e.
 	/// for an ODE or embeddings model.
 	///
@@ -108,35 +115,61 @@ impl OutputSelector {
 	/// # use std::sync::Arc;
 	/// # use ort::{session::{Session, RunOptions, OutputSelector}, memory::Allocator, value::Tensor};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
-	/// let mut session = Session::builder(&env)?.commit_from_file("tests/data/upsample.onnx")?;
+	/// let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 	/// let input = Tensor::<f32>::new(&Allocator::default(), [1_usize, 64, 64, 3])?;
 	///
 	/// let output0 = session.outputs()[0].name();
 	/// let options = RunOptions::new()?.with_outputs(
 	/// 	OutputSelector::default()
-	/// 		.preallocate(output0, Tensor::<f32>::new(&Allocator::default(), [1_usize, 128, 128, 3])?)
+	/// 		.preallocate(output0.clone(), Tensor::<f32>::new(&Allocator::default(), [1_usize, 128, 128, 3])?)
 	/// );
 	///
 	/// let outputs = session.run_with_options(ort::inputs![input], &options)?;
 	/// # 	Ok(())
 	/// # }
 	/// ```
-	pub fn preallocate<T: ValueTypeMarker>(mut self, name: impl Into<String>, value: Value<T>) -> Self {
+	pub fn preallocate<T: DefiniteTensorValueTypeMarker>(mut self, name: impl Into<Arc<str>>, value: Value<T>) -> Self {
 		self.preallocated_outputs.insert(name.into(), value.into_dyn());
 		self
 	}
 
+	#[allow(clippy::type_complexity)]
 	pub(crate) fn resolve_outputs<'a, 's: 'a>(
 		&'a self,
 		outputs: &'s [Outlet]
-	) -> (SmallVec<[&'a str; STACK_SESSION_OUTPUTS]>, SmallVec<[Option<DynValue>; STACK_SESSION_OUTPUTS]>) {
-		if self.use_defaults { outputs.iter() } else { [].iter() }
+	) -> Result<(SmallVec<[Arc<str>; STACK_SESSION_OUTPUTS]>, SmallVec<[Option<DynValue>; STACK_SESSION_OUTPUTS]>)> {
+		let mut names: SmallVec<[Arc<str>; STACK_SESSION_OUTPUTS]> = SmallVec::new();
+		let mut values: SmallVec<[Option<DynValue>; STACK_SESSION_OUTPUTS]> = SmallVec::new();
+		for name in if self.use_defaults { outputs.iter() } else { [].iter() }
 			.map(|o| o.name())
-			.filter(|n| !self.default_blocklist.iter().any(|e| e == n))
-			.chain(self.allowlist.iter().map(|x| x.as_str()))
-			.map(|n| (n, self.preallocated_outputs.get(n).map(DynValue::clone_of)))
-			.unzip()
+			.filter(|n| !self.default_blocklist.iter().any(|e| *e == **n))
+			.chain(self.preallocated_outputs.iter().map(|(k, _)| k))
+			.chain(self.allowlist.iter())
+		{
+			if names.contains(name) {
+				continue;
+			}
+
+			let value = match self.preallocated_outputs.get(name) {
+				Some(value) => {
+					// We hold one handle; any other belongs to the outputs of a previous run (or something they were
+					// given to)
+					if Arc::strong_count(&value.inner) != 1 {
+						return Err(Error::new_with_code(
+							ErrorCode::InvalidArgument,
+							format!(
+								"The value preallocated for output '{name}' is still in use; every value returned for this output by a previous run must be dropped before it can be overwritten by another run (`.clone()` the value to keep its contents)"
+							)
+						));
+					}
+					Some(DynValue::clone_of(value))
+				}
+				None => None
+			};
+			names.push(Arc::clone(name));
+			values.push(value);
+		}
+		Ok((names, values))
 	}
 }
 
@@ -153,7 +186,6 @@ impl SelectedOutputMarker for HasSelectedOutputs {}
 pub(crate) struct UntypedRunOptions {
 	pub(crate) ptr: NonNull<ort_sys::OrtRunOptions>,
 	pub(crate) outputs: OutputSelector,
-	#[cfg(feature = "api-20")]
 	adapters: Vec<Arc<AdapterInner>>
 }
 
@@ -219,7 +251,6 @@ impl RunOptions {
 			inner: Arc::new(UntypedRunOptions {
 				ptr,
 				outputs: OutputSelector::default(),
-				#[cfg(feature = "api-20")]
 				adapters: Vec::new()
 			}),
 			_marker: PhantomData
@@ -236,8 +267,7 @@ impl<O: SelectedOutputMarker> RunOptions<O> {
 	/// # use std::sync::Arc;
 	/// # use ort::{session::{Session, RunOptions, OutputSelector}, memory::Allocator, value::Tensor};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
-	/// let mut session = Session::builder(&env)?.commit_from_file("tests/data/upsample.onnx")?;
+	/// let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 	/// let input = Tensor::<f32>::new(&Allocator::default(), [1_usize, 64, 64, 3])?;
 	///
 	/// let output0 = session.outputs()[0].name();
@@ -245,9 +275,9 @@ impl<O: SelectedOutputMarker> RunOptions<O> {
 	/// 	// Disable all outputs...
 	/// 	OutputSelector::no_default()
 	/// 		// except for the first one...
-	/// 		.with(output0)
+	/// 		.with(output0.clone())
 	/// 		// and since this is a 2x upsampler model, pre-allocate the output to be twice as large.
-	/// 		.preallocate(output0, Tensor::<f32>::new(&Allocator::default(), [1_usize, 128, 128, 3])?)
+	/// 		.preallocate(output0.clone(), Tensor::<f32>::new(&Allocator::default(), [1_usize, 128, 128, 3])?)
 	/// );
 	///
 	/// // `outputs[0]` will be the tensor we just pre-allocated.
@@ -292,7 +322,7 @@ impl<O: SelectedOutputMarker> RunOptions<O> {
 	/// # use std::sync::Arc;
 	/// # use ort::{session::{Session, RunOptions, OutputSelector}, value::Value};
 	/// # fn main() -> ort::Result<()> {
-	/// # 	let mut session = Session::builder(ort::test_util::test_env())?.commit_from_file("tests/data/upsample.onnx")?;
+	/// # 	let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 	/// # 	let input = Value::from_array(ndarray::Array4::<f32>::zeros((1, 64, 64, 3)))?;
 	/// let run_options = Arc::new(RunOptions::new()?);
 	///
@@ -320,7 +350,7 @@ impl<O: SelectedOutputMarker> RunOptions<O> {
 	/// # use std::sync::Arc;
 	/// # use ort::{session::{Session, RunOptions, OutputSelector}, value::Value};
 	/// # fn main() -> ort::Result<()> {
-	/// # 	let mut session = Session::builder(ort::test_util::test_env())?.commit_from_file("tests/data/upsample.onnx")?;
+	/// # 	let session = Session::builder()?.commit_from_file("tests/data/upsample.onnx")?;
 	/// # 	let input = Value::from_array(ndarray::Array4::<f32>::zeros((1, 64, 64, 3)))?;
 	/// let run_options = Arc::new(RunOptions::new()?);
 	///
@@ -375,8 +405,7 @@ impl<O: SelectedOutputMarker> RunOptions<O> {
 	/// # 	Ok(())
 	/// # }
 	/// ```
-	#[cfg(feature = "api-23")]
-	pub fn get(&mut self, key: impl AsRef<str>) -> Option<String> {
+	pub fn get(&self, key: impl AsRef<str>) -> Option<String> {
 		let cstr =
 			with_cstr(key.as_ref().as_bytes(), &|key| Ok(NonNull::new(ortsys![unsafe GetRunConfigEntry(self.inner.ptr.as_ptr(), key.as_ptr())].cast_mut())))
 				.ok()??;
@@ -384,11 +413,9 @@ impl<O: SelectedOutputMarker> RunOptions<O> {
 		Some(unsafe { CStr::from_ptr(cstr.as_ptr()) }.to_str().ok()?.to_string())
 	}
 
-	#[cfg(feature = "api-20")]
-	#[cfg_attr(docsrs, doc(cfg(feature = "api-20")))]
 	pub fn add_adapter(&mut self, adapter: &Adapter) -> Result<()> {
 		let Some(inner) = Arc::get_mut(&mut self.inner) else {
-			panic!("Expected RunOptions to have exclusive access");
+			return Err(Error::new("Expected RunOptions to have exclusive access"));
 		};
 		ortsys![unsafe RunOptionsAddActiveLoraAdapter(inner.ptr.as_ptr(), adapter.ptr())?];
 		inner.adapters.push(Arc::clone(&adapter.inner));
@@ -400,10 +427,17 @@ impl<O: SelectedOutputMarker> RunOptions<O> {
 		Ok(())
 	}
 
-	pub fn log_level(&self) -> Result<LogLevel> {
-		let mut log_level = ort_sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_VERBOSE;
-		ortsys![unsafe RunOptionsGetRunLogSeverityLevel(self.ptr(), &mut log_level as *mut ort_sys::OrtLoggingLevel as *mut _)?];
-		Ok(LogLevel::from(log_level))
+	pub fn log_level(&self) -> Option<LogLevel> {
+		let mut log_level = 0;
+		ortsys![unsafe RunOptionsGetRunLogSeverityLevel(self.ptr(), &mut log_level).expect("infallible")];
+		match log_level {
+			-1 => None,
+			0 => Some(LogLevel::Verbose),
+			1 => Some(LogLevel::Info),
+			2 => Some(LogLevel::Warning),
+			3 => Some(LogLevel::Error),
+			_ => Some(LogLevel::Fatal)
+		}
 	}
 
 	pub fn set_log_verbosity(&mut self, verbosity: c_int) -> Result<()> {
@@ -411,10 +445,10 @@ impl<O: SelectedOutputMarker> RunOptions<O> {
 		Ok(())
 	}
 
-	pub fn log_verbosity(&self) -> Result<i32> {
+	pub fn log_verbosity(&self) -> i32 {
 		let mut verbosity = 0;
-		ortsys![unsafe RunOptionsGetRunLogVerbosityLevel(self.ptr(), &mut verbosity)?];
-		Ok(verbosity)
+		ortsys![unsafe RunOptionsGetRunLogVerbosityLevel(self.ptr(), &mut verbosity).expect("infallible")];
+		verbosity
 	}
 
 	pub fn disable_device_sync(&mut self) -> Result<()> {
@@ -439,8 +473,107 @@ impl<O: SelectedOutputMarker> RunOptions<O> {
 
 impl<O: SelectedOutputMarker> AsPointer for RunOptions<O> {
 	type Sys = ort_sys::OrtRunOptions;
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.inner.ptr.as_ptr()
+	}
+	private_impl!();
+}
+
+#[cfg(test)]
+mod tests {
+	use super::RunOptions;
+	use crate::{Result, logging::LogLevel, session::Session, value::Tensor};
+
+	#[test]
+	fn test_log_level() -> Result<()> {
+		let mut options = RunOptions::new()?;
+		assert!(options.log_level().is_none());
+
+		for level in [LogLevel::Verbose, LogLevel::Info, LogLevel::Warning, LogLevel::Error, LogLevel::Fatal] {
+			options.set_log_level(level)?;
+			assert_eq!(options.log_level(), Some(level));
+		}
+		Ok(())
+	}
+
+	#[test]
+	fn test_log_verbosity() -> Result<()> {
+		let mut options = RunOptions::new()?;
+		options.set_log_verbosity(3)?;
+		assert_eq!(options.log_verbosity(), 3);
+		Ok(())
+	}
+
+	#[test]
+	fn test_tag() -> Result<()> {
+		let options = RunOptions::new()?;
+		assert_eq!(options.tag()?, "");
+
+		let mut options = options.with_tag("first")?;
+		assert_eq!(options.tag()?, "first");
+		options.set_tag("second")?;
+		assert_eq!(options.tag()?, "second");
+
+		assert!(options.set_tag("nul\0byte").is_err());
+
+		Ok(())
+	}
+
+	#[test]
+	fn test_config_entries() -> Result<()> {
+		let _ = ort::init().commit();
+
+		let mut options = RunOptions::new()?;
+		assert_eq!(options.get("foobar"), None);
+		options.set("foobar", "123")?;
+		assert_eq!(options.get("foobar").as_deref(), Some("123"));
+		options.set("foobar", "456")?;
+		assert_eq!(options.get("foobar").as_deref(), Some("456"));
+
+		options.disable_device_sync()?;
+		assert_eq!(options.get("disable_synchronize_execution_providers").as_deref(), Some("1"));
+
+		assert!(options.set("bad\0key", "1").is_err());
+		assert_eq!(options.get("bad\0key"), None);
+
+		Ok(())
+	}
+
+	#[test]
+	fn test_terminate() -> Result<()> {
+		let session = Session::builder()?.commit_from_file("tests/data/mul_add.onnx")?;
+		let x = Tensor::<f32>::from_array(([1_usize, 3], vec![1.0, 2.0, 3.0]))?;
+
+		let options = RunOptions::new()?;
+		options.terminate()?;
+		assert!(session.run_with_options(crate::inputs![&x], &options).is_err());
+
+		options.unterminate()?;
+		assert!(session.run_with_options(crate::inputs![&x], &options).is_ok());
+
+		Ok(())
+	}
+
+	#[test]
+	#[cfg(feature = "api-25")]
+	fn test_run_profiling() -> Result<()> {
+		use std::fs;
+
+		let dir = std::env::temp_dir().join(format!("ort-run-profiling-{}", std::process::id()));
+		fs::create_dir_all(&dir).expect("failed to create profiling dir");
+
+		let session = Session::builder()?.commit_from_file("tests/data/mul_add.onnx")?;
+		let x = Tensor::<f32>::from_array(([1_usize, 3], vec![1.0, 2.0, 3.0]))?;
+
+		let mut options = RunOptions::new()?;
+		options.enable_profiling(dir.join("run"))?;
+		session.run_with_options(crate::inputs![&x], &options)?;
+		options.disable_profiling()?;
+		session.run_with_options(crate::inputs![&x], &options)?;
+
+		let profiles = fs::read_dir(&dir).expect("failed to read profiling dir").count();
+		let _ = fs::remove_dir_all(&dir);
+		assert_eq!(profiles, 1, "expected exactly one profile tp be generated");
+		Ok(())
 	}
 }

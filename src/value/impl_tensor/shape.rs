@@ -8,30 +8,37 @@ use core::{
 
 use smallvec::{SmallVec, smallvec};
 
-#[derive(Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq, Hash)]
 pub struct Shape {
 	inner: SmallVec<[i64; 4]>
 }
 
 impl Shape {
+	#[inline]
 	pub fn new(dims: impl IntoIterator<Item = i64>) -> Self {
 		Self { inner: dims.into_iter().collect() }
 	}
 
-	pub fn empty(rank: usize) -> Self {
+	#[inline]
+	pub fn scalar() -> Self {
+		Self { inner: SmallVec::new() }
+	}
+
+	#[inline]
+	pub fn zeros(rank: usize) -> Self {
 		Self { inner: smallvec![0; rank] }
 	}
 
 	#[doc(alias = "numel")]
-	pub fn num_elements(&self) -> usize {
+	pub fn num_elements(&self) -> Option<usize> {
 		let mut size = 1usize;
-		for dim in &self.inner {
-			if *dim < 0 {
-				return 0;
+		for &dim in &self.inner {
+			if dim < 0 {
+				return None;
 			}
-			size *= *dim as usize;
+			size = size.checked_mul(dim.try_into().ok()?)?;
 		}
-		size
+		Some(size)
 	}
 
 	#[cfg(feature = "ndarray")]
@@ -149,5 +156,26 @@ impl Deref for SymbolicDimensions {
 	type Target = [String];
 	fn deref(&self) -> &Self::Target {
 		&self.0
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::Shape;
+
+	#[test]
+	fn test_shape_conversions() {
+		let expected = Shape::new([2_i64, 3]);
+		assert_eq!(Shape::from(vec![2_usize, 3]), expected);
+		assert_eq!(Shape::from(vec![2_i64, 3]), expected);
+		assert_eq!(Shape::from([2_usize, 3].as_slice()), expected);
+		assert_eq!(Shape::from([2_i64, 3].as_slice()), expected);
+		assert_eq!(Shape::from([2_usize, 3]), expected);
+		assert_eq!(Shape::from([2_i64, 3]), expected);
+		assert_eq!([2_usize, 3].into_iter().collect::<Shape>(), expected);
+		assert_eq!(expected.to_string(), "[2, 3]");
+		assert_eq!(format!("{expected:?}"), "[2, 3]");
+		assert_eq!(expected.num_elements(), Some(6));
+		assert_eq!(Shape::new([-1_i64, 3]).num_elements(), None);
 	}
 }

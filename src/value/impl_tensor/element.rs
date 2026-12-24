@@ -68,19 +68,19 @@ impl TensorElementType {
 			TensorElementType::Uint2 | TensorElementType::Int2 => container_capacity.div_ceil(4),
 			TensorElementType::Uint4 | TensorElementType::Int4 | TensorElementType::Float4E2M1 => container_capacity.div_ceil(2),
 			TensorElementType::Bool | TensorElementType::Int8 | TensorElementType::Uint8 => container_capacity,
-			TensorElementType::Int16 | TensorElementType::Uint16 => container_capacity * 2,
-			TensorElementType::Int32 | TensorElementType::Uint32 => container_capacity * 4,
-			TensorElementType::Int64 | TensorElementType::Uint64 => container_capacity * 8,
+			TensorElementType::Int16 | TensorElementType::Uint16 => container_capacity.checked_mul(2)?,
+			TensorElementType::Int32 | TensorElementType::Uint32 => container_capacity.checked_mul(4)?,
+			TensorElementType::Int64 | TensorElementType::Uint64 => container_capacity.checked_mul(8)?,
 			TensorElementType::Float8E4M3FN
 			| TensorElementType::Float8E4M3FNUZ
 			| TensorElementType::Float8E5M2
 			| TensorElementType::Float8E5M2FNUZ
 			| TensorElementType::Float8E8M0 => container_capacity,
-			TensorElementType::Float16 | TensorElementType::Bfloat16 => container_capacity * 2,
-			TensorElementType::Float32 => container_capacity * 4,
-			TensorElementType::Float64 => container_capacity * 8,
-			TensorElementType::Complex64 => container_capacity * 8,
-			TensorElementType::Complex128 => container_capacity * 16,
+			TensorElementType::Float16 | TensorElementType::Bfloat16 => container_capacity.checked_mul(2)?,
+			TensorElementType::Float32 => container_capacity.checked_mul(4)?,
+			TensorElementType::Float64 => container_capacity.checked_mul(8)?,
+			TensorElementType::Complex64 => container_capacity.checked_mul(8)?,
+			TensorElementType::Complex128 => container_capacity.checked_mul(16)?,
 			TensorElementType::String | TensorElementType::Undefined => {
 				// ONNX Runtime doesn't support `GetTensorSizeInBytes` for string tensors either
 				return None;
@@ -193,7 +193,7 @@ impl From<ort_sys::ONNXTensorElementDataType> for TensorElementType {
 
 /// Trait used to map Rust types (for example `f32`) to ONNX tensor element data types (for example `Float`).
 #[diagnostic::on_unimplemented(message = "`{Self}` is not a supported tensor element type")]
-pub trait IntoTensorElementType {
+pub trait IntoTensorElementType: Send + Sync {
 	/// Returns the ONNX tensor element data type corresponding to the given Rust type.
 	fn into_tensor_element_type() -> TensorElementType;
 
@@ -211,7 +211,8 @@ pub trait PrimitiveTensorElementType: IntoTensorElementType {
 }
 
 macro_rules! impl_type_trait {
-	($type_:ty, $variant:ident) => {
+	($(#[$m:meta])* $type_:ty, $variant:ident) => {
+		$(#[$m])*
 		impl IntoTensorElementType for $type_ {
 			fn into_tensor_element_type() -> TensorElementType {
 				TensorElementType::$variant
@@ -220,6 +221,7 @@ macro_rules! impl_type_trait {
 			private_impl!();
 		}
 
+		$(#[$m])*
 		impl PrimitiveTensorElementType for $type_ {
 			private_impl!();
 		}
@@ -234,23 +236,39 @@ impl_type_trait!(i16, Int16);
 impl_type_trait!(i32, Int32);
 impl_type_trait!(i64, Int64);
 impl_type_trait!(bool, Bool);
-#[cfg(feature = "half")]
-#[cfg_attr(docsrs, doc(cfg(feature = "half")))]
-impl_type_trait!(half::f16, Float16);
-#[cfg(feature = "nightly")]
-impl_type_trait!(f16, Float16);
+impl_type_trait!(
+	#[cfg(feature = "half")]
+	#[cfg_attr(docsrs, doc(cfg(feature = "half")))]
+	half::f16,
+	Float16
+);
+impl_type_trait!(
+	#[cfg(feature = "nightly")]
+	#[cfg_attr(docsrs, doc(cfg(feature = "nightly")))]
+	f16,
+	Float16
+);
 impl_type_trait!(f64, Float64);
 impl_type_trait!(u32, Uint32);
 impl_type_trait!(u64, Uint64);
-#[cfg(feature = "half")]
-#[cfg_attr(docsrs, doc(cfg(feature = "half")))]
-impl_type_trait!(half::bf16, Bfloat16);
-#[cfg(feature = "num-complex")]
-#[cfg_attr(docsrs, doc(cfg(feature = "num-complex")))]
-impl_type_trait!(num_complex::Complex32, Complex64);
-#[cfg(feature = "num-complex")]
-#[cfg_attr(docsrs, doc(cfg(feature = "num-complex")))]
-impl_type_trait!(num_complex::Complex64, Complex128);
+impl_type_trait!(
+	#[cfg(feature = "half")]
+	#[cfg_attr(docsrs, doc(cfg(feature = "half")))]
+	half::bf16,
+	Bfloat16
+);
+impl_type_trait!(
+	#[cfg(feature = "num-complex")]
+	#[cfg_attr(docsrs, doc(cfg(feature = "num-complex")))]
+	num_complex::Complex32,
+	Complex64
+);
+impl_type_trait!(
+	#[cfg(feature = "num-complex")]
+	#[cfg_attr(docsrs, doc(cfg(feature = "num-complex")))]
+	num_complex::Complex64,
+	Complex128
+);
 
 impl IntoTensorElementType for String {
 	fn into_tensor_element_type() -> TensorElementType {
@@ -296,40 +314,51 @@ impl Utf8Data for Arc<str> {
 
 #[cfg(test)]
 mod tests {
+	use alloc::{borrow::Cow, sync::Arc};
 	use core::ptr::NonNull;
 
 	use super::TensorElementType;
 	use crate::{
-		memory::Allocator,
-		value::{DynTensor, Shape, SymbolicDimensions, TensorRef, TensorValueType, ValueType, r#type::extract_data_type_from_tensor_info}
+		Result,
+		value::{Shape, SymbolicDimensions, Tensor, TensorRef, TensorValueType, ValueType, r#type::extract_data_type_from_tensor_info}
 	};
 
-	#[test]
-	fn test_value_types() -> crate::Result<()> {
+	const ALL_TYPES: [TensorElementType; 27] = {
 		use TensorElementType::*;
-		for ty in [
-			Bool,
-			Float8E4M3FN,
-			Float8E4M3FNUZ,
-			Float8E5M2,
-			Float8E5M2FNUZ,
-			Bfloat16,
-			Float16,
+		[
 			Float32,
-			Float64,
+			Uint8,
 			Int8,
+			Uint16,
 			Int16,
 			Int32,
 			Int64,
-			Uint8,
-			Uint16,
+			String,
+			Bool,
+			Float16,
+			Float64,
 			Uint32,
 			Uint64,
 			Complex64,
 			Complex128,
-			Undefined,
-			String
-		] {
+			Bfloat16,
+			Float8E4M3FN,
+			Float8E4M3FNUZ,
+			Float8E5M2,
+			Float8E5M2FNUZ,
+			Uint4,
+			Int4,
+			Float4E2M1,
+			Uint2,
+			Int2,
+			Float8E8M0,
+			Undefined
+		]
+	};
+
+	#[test]
+	fn test_value_types() -> Result<()> {
+		for ty in ALL_TYPES {
 			let value_type = ValueType::Tensor {
 				ty,
 				shape: Shape::default(),
@@ -341,17 +370,7 @@ mod tests {
 	}
 
 	#[test]
-	fn test_4bit_byte_size() -> crate::Result<()> {
-		for ty in [TensorElementType::Int4, TensorElementType::Uint4] {
-			let tensor = DynTensor::new(&Allocator::default(), ty, [3_usize])?;
-			assert_eq!(ty.byte_size(3), Some(2));
-			assert_eq!(tensor.size(), ty.byte_size(3));
-		}
-		Ok(())
-	}
-
-	#[test]
-	fn test_create_extract_types() -> crate::Result<()> {
+	fn test_create_extract_types() -> Result<()> {
 		use TensorElementType::*;
 
 		macro_rules! do_test {
@@ -391,6 +410,74 @@ mod tests {
 			do_test!(Complex128, num_complex::Complex64, num_complex::Complex64::new(391.2039, 8493.0));
 		}
 
+		Ok(())
+	}
+
+	#[test]
+	fn test_element_type_round_trip() {
+		for ty in ALL_TYPES {
+			assert_eq!(TensorElementType::from(ort_sys::ONNXTensorElementDataType::from(ty)), ty);
+		}
+	}
+
+	#[test]
+	fn test_element_type_display() {
+		let mut names = ALL_TYPES[..ALL_TYPES.len() - 1].iter().map(|ty| ty.to_string()).collect::<Vec<_>>();
+		assert!(names.iter().all(|n| !n.is_empty()));
+		names.sort();
+		names.dedup();
+		assert_eq!(names.len(), ALL_TYPES.len() - 1, "element types should have unique displays");
+
+		assert_eq!(TensorElementType::Float32.to_string(), "f32");
+		assert_eq!(TensorElementType::Uint2.to_string(), "u2");
+		assert_eq!(TensorElementType::Float8E4M3FN.to_string(), "f8_e4m3fn");
+	}
+
+	#[test]
+	fn test_byte_size() {
+		use TensorElementType::*;
+		for (ty, size) in [
+			(Uint2, Some(2)),
+			(Int2, Some(2)),
+			(Uint4, Some(3)),
+			(Float4E2M1, Some(3)),
+			(Bool, Some(5)),
+			(Uint8, Some(5)),
+			(Float8E5M2, Some(5)),
+			(Float8E8M0, Some(5)),
+			(Int16, Some(10)),
+			(Float16, Some(10)),
+			(Bfloat16, Some(10)),
+			(Uint32, Some(20)),
+			(Float32, Some(20)),
+			(Int64, Some(40)),
+			(Float64, Some(40)),
+			(Complex64, Some(40)),
+			(Complex128, Some(80)),
+			(String, None),
+			(Undefined, None)
+		] {
+			assert_eq!(ty.byte_size(5), size, "{ty}");
+		}
+		assert_eq!(Int64.byte_size(usize::MAX), None);
+		assert_eq!(Complex128.byte_size(usize::MAX / 8), None);
+		assert_eq!(Uint2.byte_size(usize::MAX), Some(usize::MAX.div_ceil(4)));
+	}
+
+	#[test]
+	fn test_utf8_data() -> Result<()> {
+		let expected = ["a", "bc"];
+
+		let strs = Tensor::from_string_array(([2_usize], expected.as_slice()))?;
+		assert_eq!(strs.try_extract_strings()?.1, expected);
+
+		let cows = [Cow::Borrowed("a"), Cow::Owned("bc".to_string())];
+		let cows = Tensor::from_string_array(([2_usize], cows.as_slice()))?;
+		assert_eq!(cows.try_extract_strings()?.1, expected);
+
+		let arcs: [Arc<str>; 2] = [Arc::from("a"), Arc::from("bc")];
+		let arcs = Tensor::from_string_array(([2_usize], arcs.as_slice()))?;
+		assert_eq!(arcs.try_extract_strings()?.1, expected);
 		Ok(())
 	}
 }

@@ -32,16 +32,16 @@ async fn main() -> anyhow::Result<()> {
 		.with(tracing_subscriber::fmt::layer())
 		.init();
 
-	// Create our environment, registering EPs based on feature flags; you can also simply do `ort::init().build()?`
-	let env = common::get_env()?;
+	// Register EPs based on feature flags - this isn't crucial for usage and can be removed.
+	common::init()?;
 
 	// Load our model
-	let session = Session::builder(&env)?
+	let session = Session::builder()?
 		.with_optimization_level(GraphOptimizationLevel::Level1)
 		.map_err(|e| anyhow::Error::msg(e.to_string()))?
 		.with_intra_threads(4)
 		.map_err(|e| anyhow::Error::msg(e.to_string()))?
-		.commit_from_url("https://cdn.pyke.io/0/pyke:ort-rs/example-models@0.0.0/gpt2.onnx")?;
+		.commit_from_file(ort_test_util::download_model("https://cdn.pyke.io/0/pyke:ort-rs/example-models@0.0.0/gpt2.onnx")?)?;
 
 	// Load the tokenizer and encode the prompt into a sequence of tokens.
 	let tokenizer = Tokenizer::from_file(
@@ -83,7 +83,7 @@ fn generate_stream(
 	async_stream_lite::try_async_stream(|yielder| async move {
 		for _ in 0..gen_tokens {
 			let probabilities = {
-				let mut session = session.lock().await;
+				let session = session.lock().await;
 				let options = RunOptions::new()?;
 				let outputs = session
 					.run_async(ort::inputs![Tensor::from_array((vec![1, 1, tokens.len() as i64], tokens.clone()))?], &options)?

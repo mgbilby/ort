@@ -16,7 +16,7 @@ use crate::{
 	AsPointer,
 	error::{Error, ErrorCode, Result},
 	ortsys,
-	value::{TensorValueType, Value, ValueType, ref_mut::mut_methods}
+	value::{IntoTensorElementType, TensorValueType, Value, ValueType, ref_mut::mut_methods}
 };
 
 impl<Type: TensorValueTypeMarker + ?Sized> Value<Type> {
@@ -52,7 +52,7 @@ impl<Type: TensorValueTypeMarker + ?Sized> Value<Type> {
 	#[cfg_attr(docsrs, doc(cfg(feature = "ndarray")))]
 	pub fn try_extract_array<T: PrimitiveTensorElementType>(&self) -> Result<ndarray::ArrayViewD<'_, T>> {
 		extract_tensor(self, T::into_tensor_element_type())
-			.and_then(|(ptr, shape)| Ok(unsafe { ndarray::ArrayView::from_shape_ptr(shape.to_ixdyn(), data_ptr(ptr)?) }))
+			.and_then(|(ptr, shape)| Ok(unsafe { ndarray::ArrayView::from_shape_ptr(array_dim::<T>(shape)?, data_ptr(ptr, num_elements(shape)?)?) }))
 	}
 
 	/// Attempt to extract the singular value from a scalar tensor of type `T`.
@@ -79,14 +79,14 @@ impl<Type: TensorValueTypeMarker + ?Sized> Value<Type> {
 	/// [`DynValue`]: crate::value::DynValue
 	pub fn try_extract_scalar<T: PrimitiveTensorElementType + Copy>(&self) -> Result<T> {
 		extract_tensor(self, T::into_tensor_element_type()).and_then(|(ptr, shape)| {
-			if shape.num_elements() != 1 {
+			if shape.num_elements() != Some(1) {
 				return Err(Error::new_with_code(
 					ErrorCode::InvalidArgument,
-					format!("Cannot extract scalar {} from a tensor with {} elements", T::into_tensor_element_type(), shape.num_elements())
+					format!("Cannot extract scalar {} from a tensor with shape {shape:?}", T::into_tensor_element_type())
 				));
 			}
 
-			Ok(unsafe { *data_ptr(ptr)? })
+			Ok(unsafe { *data_ptr(ptr, 1)? })
 		})
 	}
 
@@ -119,8 +119,10 @@ impl<Type: TensorValueTypeMarker + ?Sized> Value<Type> {
 	///
 	/// [`DynValue`]: crate::value::DynValue
 	pub fn try_extract_tensor<T: PrimitiveTensorElementType>(&self) -> Result<(&Shape, &[T])> {
-		extract_tensor(self, T::into_tensor_element_type())
-			.and_then(|(ptr, shape)| Ok((shape, unsafe { slice::from_raw_parts(data_ptr(ptr)?, shape.num_elements()) })))
+		extract_tensor(self, T::into_tensor_element_type()).and_then(|(ptr, shape)| {
+			let numel = num_elements(shape)?;
+			Ok((shape, unsafe { slice::from_raw_parts(data_ptr(ptr, numel)?, numel) }))
+		})
 	}
 
 	/// Attempt to extract the underlying data into a Rust `ndarray`.
@@ -227,7 +229,7 @@ mut_methods! {
 		#[cfg_attr(docsrs, doc(cfg(feature = "ndarray")))]
 		pub fn try_extract_array_mut[T: PrimitiveTensorElementType](&mut self) -> Result<ndarray::ArrayViewMutD<'_, T>> {
 			extract_tensor::<Type>(self, T::into_tensor_element_type())
-				.and_then(|(ptr, shape)| Ok(unsafe { ndarray::ArrayViewMut::from_shape_ptr(shape.to_ixdyn(), data_ptr(ptr)?) }))
+				.and_then(|(ptr, shape)| Ok(unsafe { ndarray::ArrayViewMut::from_shape_ptr(array_dim::<T>(shape)?, data_ptr(ptr, num_elements(shape)?)?) }))
 		}
 
 		/// Attempt to extract the underlying data into a view tuple, consisting of the tensor's shape and a
@@ -257,7 +259,10 @@ mut_methods! {
 		/// [`DynValue`]: crate::value::DynValue
 		pub fn try_extract_tensor_mut[T: PrimitiveTensorElementType](&mut self) -> Result<(&Shape, &mut [T])> {
 			extract_tensor(self, T::into_tensor_element_type())
-				.and_then(|(ptr, shape)| Ok((shape, unsafe { slice::from_raw_parts_mut(data_ptr(ptr)?, shape.num_elements()) })))
+				.and_then(|(ptr, shape)| {
+					let numel = num_elements(shape)?;
+					Ok((shape, unsafe { slice::from_raw_parts_mut(data_ptr(ptr, numel)?, numel) }))
+				})
 		}
 	}
 }
@@ -289,27 +294,60 @@ fn extract_tensor<Type: TensorValueTypeMarker + ?Sized>(value: &Value<Type>, exp
 	}
 }
 
-unsafe fn data_ptr<T>(ptr: *mut ort_sys::OrtValue) -> Result<*mut T> {
-	let mut output_array_ptr: *mut c_void = ptr::null_mut();
-	ortsys![unsafe GetTensorMutableData(ptr, &mut output_array_ptr)?];
+pub(crate) fn num_elements(shape: &Shape) -> Result<usize> {
+	shape
+		.num_elements()
+		.ok_or_else(|| Error::new_with_code(ErrorCode::InvalidArgument, format!("Shape {shape:?} is too large")))
+}
 
-	// Cast the pointer to the expected data type now.
-	// We do this here because the very next step is to replace the pointer with a dangling one in the case of
-	// zero-sized tensors. If we do this to a `c_void` pointer, the dangling pointer will be aligned to 1 byte,
-	// meaning casting to T afterwards is UB if T has alignment >= 2.
-	let mut output_array_ptr = output_array_ptr.cast::<T>();
-
-	// Zero-sized tensors can have a null data pointer. An empty slice with a null data pointer is invalid, but it is
-	// valid to have an empty slice with a *dangling* pointer. Note that this function is only called when the data
-	// resides on the CPU, so this won't change semantics for non-CPU data.
-	if output_array_ptr.is_null() {
-		output_array_ptr = NonNull::dangling().as_ptr();
+#[cfg(feature = "ndarray")]
+fn array_dim<T>(shape: &Shape) -> Result<ndarray::IxDyn> {
+	// ndarray requires that the size of the array fits in an `isize`, *ignoring axes of length zero*, i.e. a shape
+	// like `[0, isize::MAX, isize::MAX]` isn't allowed even though it's technically empty
+	let size = shape
+		.iter()
+		.filter(|dim| **dim != 0)
+		.try_fold(size_of::<T>().max(1), |size, dim| size.checked_mul(usize::try_from(*dim).ok()?));
+	match size {
+		Some(size) if isize::try_from(size).is_ok() => Ok(shape.to_ixdyn()),
+		_ => Err(Error::new_with_code(ErrorCode::InvalidArgument, format!("Shape {shape:?} is too large")))
 	}
-	Ok(output_array_ptr)
+}
+
+pub(crate) unsafe fn data_ptr<T: IntoTensorElementType>(ptr: *mut ort_sys::OrtValue, numel: usize) -> Result<*mut T> {
+	let mut data_ptr: *mut c_void = ptr::null_mut();
+	ortsys![unsafe GetTensorMutableData(ptr, &mut data_ptr)?];
+
+	// An empty tensor doesn't necessarily have a usable data pointer; it might be null or a dangling pointer that
+	// isn't aligned for `T`.
+	if numel == 0 {
+		return Ok(NonNull::dangling().as_ptr());
+	}
+
+	let data_ptr = data_ptr.cast::<T>();
+	if data_ptr.is_null() {
+		return Err(Error::new("Tensor has no data"));
+	}
+	if !data_ptr.is_aligned() {
+		return Err(Error::new(format!("Tensor data is not sufficiently aligned to be accessed as `{}`", core::any::type_name::<T>())));
+	}
+
+	// ONNX Runtime copies the bytes from a bool initializer as-is, without verifying if they're all 0 or 1, so we have
+	// to do that ourselves. Yay.
+	if T::into_tensor_element_type() == TensorElementType::Bool {
+		let bytes = unsafe { slice::from_raw_parts(data_ptr.cast::<u8>(), numel) };
+		if bytes.iter().any(|byte| *byte > 1) {
+			return Err(Error::new("Boolean tensor contains values other than 0 or 1"));
+		}
+	}
+
+	Ok(data_ptr)
 }
 
 fn extract_strings(ptr: *mut ort_sys::OrtValue, shape: &Shape) -> Result<Vec<String>> {
-	let len = shape.num_elements();
+	let Some(len) = shape.num_elements() else {
+		return Err(Error::new_with_code(ErrorCode::InvalidArgument, format!("Shape {shape:?} is too large")));
+	};
 	// Total length of string data, not including \0 suffix
 	let mut total_length = 0;
 	ortsys![unsafe GetStringTensorDataLength(ptr, &mut total_length)?];
@@ -432,13 +470,17 @@ mut_methods! {
 
 #[cfg(test)]
 mod tests {
+	use core::panic::AssertUnwindSafe;
+
 	use crate::{
-		memory::Allocator,
-		value::{Shape, Tensor}
+		ErrorCode, Result,
+		memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType},
+		util::catch_unwind,
+		value::{Map, Shape, Tensor, TensorRefMut}
 	};
 
 	#[test]
-	fn test_extract_scalar() -> crate::Result<()> {
+	fn test_extract_scalar() -> Result<()> {
 		let tensor = Tensor::<f32>::new(&Allocator::default(), Shape::new([2i64]))?;
 		assert!(tensor.try_extract_scalar::<f32>().is_err());
 
@@ -451,9 +493,70 @@ mod tests {
 	}
 
 	#[test]
-	fn test_bad_extract() -> crate::Result<()> {
+	fn test_bad_extract() -> Result<()> {
 		let tensor = Tensor::<f32>::new(&Allocator::default(), Shape::new([5i64]))?;
 		assert!(tensor.try_extract_scalar::<f64>().is_err());
+		Ok(())
+	}
+
+	#[test]
+	#[cfg(feature = "ndarray")]
+	fn test_extract_oversized_empty_array() -> Result<()> {
+		let Ok(mut tensor) = Tensor::<f32>::new(&Allocator::default(), Shape::new([0, i64::MAX / 2, i64::MAX / 2])) else {
+			return Ok(());
+		};
+		assert!(tensor.try_extract_array::<f32>().is_err());
+		assert!(tensor.try_extract_array_mut::<f32>().is_err());
+		assert_eq!(tensor.try_extract_tensor::<f32>()?.1.len(), 0);
+		Ok(())
+	}
+
+	#[test]
+	fn test_extract_invalid_bool() -> Result<()> {
+		let mut tensor = Tensor::<bool>::new(&Allocator::default(), Shape::new([4i64]))?;
+		assert_eq!(tensor.try_extract_tensor::<bool>()?.1, [false; 4]);
+		tensor[[1]] = true;
+		assert_eq!(tensor.try_extract_tensor::<bool>()?.1, [false, true, false, false]);
+
+		unsafe { tensor.data_ptr_mut().cast::<u8>().add(2).write(2) };
+		assert!(tensor.try_extract_tensor::<bool>().is_err());
+		assert!(tensor.try_extract_tensor_mut::<bool>().is_err());
+		#[cfg(feature = "ndarray")]
+		assert!(tensor.try_extract_array::<bool>().is_err());
+		assert!(!tensor[[0]]);
+		assert!(catch_unwind(AssertUnwindSafe(|| tensor[[2]])).is_err());
+
+		let scalar = Tensor::<bool>::new(&Allocator::default(), Shape::default())?;
+		assert!(!scalar.try_extract_scalar::<bool>()?);
+
+		Ok(())
+	}
+
+	#[test]
+	fn test_extract_non_tensor() -> Result<()> {
+		let map = Map::<i64, f32>::new([(1, 1.0)])?.into_dyn();
+		let err = map.try_extract_tensor::<f32>().expect_err("a map isnt a tensor");
+		assert_eq!(err.code(), ErrorCode::InvalidArgument);
+		assert!(err.message().contains("from Map<i64, f32>"), "{err}");
+		assert!(map.try_extract_strings().is_err());
+		Ok(())
+	}
+
+	#[test]
+	fn test_extract_non_cpu_tensor() -> Result<()> {
+		// yes onnxruntime this is totally cuda data nothing to see here
+		let mut data = [0.0_f32; 4];
+		let mut tensor = unsafe {
+			TensorRefMut::<f32>::from_raw(
+				&MemoryInfo::new(AllocationDevice::CUDA, 0, AllocatorType::Device, MemoryType::Default)?,
+				data.as_mut_ptr().cast(),
+				Shape::new([4])
+			)?
+		};
+		let err = tensor.try_extract_tensor::<f32>().expect_err("CUDA memory is not CPU accessible");
+		assert!(err.message().contains("not CPU accessible"), "{err}");
+		assert!(tensor.try_extract_tensor_mut::<f32>().is_err());
+		assert!(catch_unwind(AssertUnwindSafe(|| tensor[[0]])).is_err());
 		Ok(())
 	}
 }

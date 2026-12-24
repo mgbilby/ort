@@ -1,0 +1,20 @@
+[package]
+name = "ort-test-util"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "ort_test_util"
+path = "../../src/test_util.rs"
+
+[dependencies]
+ndarray = { version = "0.17", optional = true }
+ort = { path = "../../", default-features = false }
+ureq = { version = "3", default-features = false, features = [ "native-tls" ] }
+sha2 = "0.11"
+image = { version = "0.25", default-features = false, features = [ "png", "jpeg" ] }
+
+[features]
+default = [ "ndarray" ]
+ndarray = [ "dep:ndarray", "ort/ndarray" ]

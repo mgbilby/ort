@@ -36,7 +36,7 @@ use crate::{
 /// [`Operator`] structs can return the same name in [`Operator::name`] so that they are usable as simply
 /// `my.domain:Sort` in the graph.
 pub trait Operator: Send + Sync {
-	type Kernel<'attr>: Kernel + 'attr;
+	type Kernel: Kernel;
 
 	/// A list of which inputs can be reused for an output if the shapes are identical; i.e. the operation for
 	/// those outputs can be performed inplace, allowing the graph optimizer to save memory.
@@ -45,8 +45,6 @@ pub trait Operator: Send + Sync {
 	///
 	/// A `Mul` operator with inputs `A` (tensor) and `B` (scalar) would set this to `&[(0, 0)]`
 	/// since the `A` tensor can be reused for the output.
-	#[cfg(feature = "api-18")]
-	#[cfg_attr(docsrs, doc(cfg(feature = "api-18")))]
 	const INPLACES: &[(u32, u32)] = &[];
 
 	/// A list of which inputs are output without their data being changed, allowing for memory optimizations.
@@ -55,8 +53,6 @@ pub trait Operator: Send + Sync {
 	///
 	/// The `Reshape` or `Identity` operator would set this to `&[(0, 0)]` because the input's **data** doesn't change
 	/// (only the shape in the case of `Reshape`).
-	#[cfg(feature = "api-18")]
-	#[cfg_attr(docsrs, doc(cfg(feature = "api-18")))]
 	const ALIASES: &[(u32, u32)] = &[];
 
 	/// Returns the name of the operator.
@@ -68,15 +64,14 @@ pub trait Operator: Send + Sync {
 	}
 
 	/// Returns the internal name of the execution provider this operator runs on, e.g. `"CUDAExecutionProvider"` (see
-	/// [`ExecutionProvider::name`](crate::ep::ExecutionProvider::name)).
+	/// [`ExecutionProvider::NAME`](crate::ep::ExecutionProvider::NAME)).
 	///
 	/// If the returned type is not `None`, and the execution provider used by the session matches this operator's
 	/// EP type, the value will not be copied to the CPU and you may use functions like [`Tensor::data_ptr`] to
-	/// access the underlying device memory, and [`KernelContext::compute_stream`] to access the GPU compute
+	/// access the underlying device memory, and [`ComputeContext::stream`] to access the GPU compute
 	/// stream.
 	///
 	/// [`Tensor::data_ptr`]: crate::value::Tensor::data_ptr
-	/// [`KernelContext::compute_stream`]: crate::operator::KernelContext::compute_stream
 	fn execution_provider_type(&self) -> Option<&str> {
 		None
 	}
@@ -84,7 +79,7 @@ pub trait Operator: Send + Sync {
 	fn inputs(&self) -> impl IntoIterator<Item = OperatorInput>;
 	fn outputs(&self) -> impl IntoIterator<Item = OperatorOutput>;
 
-	fn create_kernel<'attr>(&self, kctx: &KernelContext<'attr>) -> crate::Result<Self::Kernel<'attr>>;
+	fn create_kernel(&self, kctx: &KernelContext) -> crate::Result<Self::Kernel>;
 
 	fn infer_shape(&self, ctx: &mut ShapeInferenceContext) -> crate::Result<()> {
 		let _ = ctx;
@@ -139,10 +134,10 @@ impl ShapeInferenceContext {
 
 impl AsPointer for ShapeInferenceContext {
 	type Sys = ort_sys::OrtShapeInferContext;
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.ptr
 	}
+	private_impl!();
 }
 
 pub struct OperatorDomain {
@@ -180,10 +175,10 @@ impl OperatorDomain {
 
 impl AsPointer for OperatorDomain {
 	type Sys = ort_sys::OrtCustomOpDomain;
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.ptr.as_ptr()
 	}
+	private_impl!();
 }
 
 impl Drop for OperatorDomain {

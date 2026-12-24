@@ -18,8 +18,8 @@ impl<'v, Type: ValueTypeMarker + ?Sized> ValueRef<'v, Type> {
 		ValueRef { inner, lifetime: PhantomData }
 	}
 
-	/// Attempts to downcast a temporary dynamic value (like [`DynValue`] or [`DynTensor`]) to a more strongly typed
-	/// variant, like [`TensorRef<T>`].
+	/// Attempts to downcast a temporary dynamic value (like [`DynValue`](crate::value::DynValue) or [`DynTensor`](crate::value::DynTensor)) to a more strongly typed
+	/// variant, like [`TensorRef<T>`](crate::value::TensorRef).
 	#[inline]
 	pub fn downcast<OtherType: ValueTypeMarker + DowncastableTarget + ?Sized>(self) -> Result<ValueRef<'v, OtherType>> {
 		let dt = self.dtype();
@@ -42,6 +42,10 @@ impl<'v, Type: ValueTypeMarker + ?Sized> ValueRef<'v, Type> {
 	pub fn into_dyn(self) -> DynValueRef<'v> {
 		unsafe { transmute(self) }
 	}
+
+	pub(crate) fn into_inner(self) -> Value<Type> {
+		self.inner
+	}
 }
 
 impl<Type: ValueTypeMarker + ?Sized> Deref for ValueRef<'_, Type> {
@@ -49,5 +53,17 @@ impl<Type: ValueTypeMarker + ?Sized> Deref for ValueRef<'_, Type> {
 
 	fn deref(&self) -> &Self::Target {
 		&self.inner
+	}
+}
+
+impl<Type: ValueTypeMarker + ?Sized> Clone for ValueRef<'_, Type> {
+	fn clone(&self) -> Self {
+		ValueRef {
+			inner: Value {
+				inner: Arc::clone(&self.inner.inner),
+				_markers: PhantomData
+			},
+			lifetime: PhantomData
+		}
 	}
 }

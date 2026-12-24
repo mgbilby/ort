@@ -1,8 +1,10 @@
-use alloc::{borrow::ToOwned, format, string::String, vec::Vec};
+use alloc::{borrow::ToOwned, boxed::Box, format, string::String, vec::Vec};
 use core::{
+	any::Any,
 	ffi::{CStr, c_char},
 	mem::ManuallyDrop,
 	ops::Deref,
+	panic::UnwindSafe,
 	ptr
 };
 
@@ -19,6 +21,7 @@ use mutex_spin as mutex;
 #[cfg(feature = "std")]
 use mutex_std as mutex;
 
+pub(crate) mod c_enum;
 mod map;
 mod stack;
 pub(crate) use self::{
@@ -27,11 +30,6 @@ pub(crate) use self::{
 	once_lock::OnceLock,
 	stack::*
 };
-#[cfg(feature = "ndarray")]
-mod ndarray;
-#[cfg(feature = "ndarray")]
-#[cfg_attr(docsrs, doc(cfg(feature = "ndarray")))]
-pub use self::ndarray::ArrayExt;
 
 /// Preloads the dynamic library at the given `path`.
 ///
@@ -57,8 +55,10 @@ pub use self::ndarray::ArrayExt;
 /// ```
 #[cfg_attr(docsrs, doc(cfg(any(feature = "preload-dylibs", feature = "load-dynamic"))))]
 #[cfg(all(feature = "preload-dylibs", not(all(target_family = "wasm", target_os = "unknown"))))]
-pub fn preload_dylib<P: libloading::AsFilename>(path: P) -> Result<(), libloading::Error> {
-	let library = unsafe { libloading::Library::new(path) }?;
+pub fn preload_dylib(path: impl AsRef<std::path::Path>) -> Result<(), crate::LoadDynamicError> {
+	let path = path.as_ref();
+	let library = unsafe { libloading::Library::new(path) }
+		.map_err(|e| crate::LoadDynamicError::new(crate::LoadDynamicErrorKind::Dlopen, Some(path.to_path_buf())).with_source(e))?;
 	// Do not run `FreeLibrary` so the library remains in the loaded modules list.
 	let _ = ManuallyDrop::new(library);
 	Ok(())
@@ -148,6 +148,13 @@ pub(crate) fn run_on_drop<F: FnOnce()>(f: F) -> RunOnDrop<F> {
 	RunOnDrop { runner: ManuallyDrop::new(f) }
 }
 
+pub(crate) fn catch_unwind<F: FnOnce() -> R + UnwindSafe, R>(f: F) -> Result<R, Box<dyn Any + Send + 'static>> {
+	#[cfg(feature = "std")]
+	return std::panic::catch_unwind(f);
+	#[cfg(not(feature = "std"))]
+	Ok(f())
+}
+
 pub(crate) fn char_p_to_string(raw: *const c_char) -> Result<String> {
 	if raw.is_null() {
 		return Ok(String::new());
@@ -203,10 +210,14 @@ impl<'a, 'p> Drop for AllocatedString<'a, 'p> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-	use alloc::ffi::CString;
-	use core::ffi::CStr;
+	use alloc::{ffi::CString, format};
+	use core::{
+		ffi::{CStr, c_char},
+		ptr
+	};
 
-	use super::{MiniMap, char_p_to_string, run_on_drop, with_cstr, with_cstr_ptr_array};
+	use super::{AllocatedString, MiniMap, char_p_to_string, run_on_drop, with_cstr, with_cstr_ptr_array};
+	use crate::{Result, memory::Allocator};
 
 	#[test]
 	fn test_run_on_drop() {
@@ -309,9 +320,52 @@ mod tests {
 	}
 
 	#[test]
+	fn test_mini_map_entries() {
+		let mut map = MiniMap::<&'static str, u32>::default();
+		assert_eq!(*map.get_or_insert_with("a", || 1), 1);
+		*map.get_or_insert_with("a", || unreachable!()) += 10;
+		assert_eq!(map.get("a"), Some(&11));
+
+		*map.get_mut("a").expect("") += 1;
+		assert_eq!(map.get_mut("b"), None);
+		assert_eq!(format!("{map:?}"), r#"{"a": 12}"#);
+		assert_eq!(map.clone(), map);
+	}
+
+	#[test]
 	fn test_char_p_to_string() {
 		let s = CString::new("foo").unwrap_or_else(|_| unreachable!());
 		let ptr = s.as_c_str().as_ptr();
 		assert_eq!("foo", char_p_to_string(ptr).expect("failed to convert string"));
+
+		assert_eq!(char_p_to_string(ptr::null()).expect("null should convert to an empty string"), "");
+
+		let s = CString::new(vec![b'a', 0xff, b'b']).unwrap_or_else(|_| unreachable!());
+		assert_eq!(char_p_to_string(s.as_ptr()).expect("failed to convert string"), "a\u{fffd}b");
+	}
+
+	#[test]
+	fn test_allocated_string() -> Result<()> {
+		let allocator = Allocator::default();
+		let alloc_str = |bytes: &[u8]| -> Result<*mut c_char> {
+			let block = allocator.alloc::<u8>(bytes.len() + 1)?;
+			let ptr = block.into_raw().cast::<u8>();
+			unsafe {
+				ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+				*ptr.add(bytes.len()) = 0;
+			}
+			Ok(ptr.cast())
+		};
+
+		let s = unsafe { AllocatedString::from_ptr(alloc_str(b"hello")?, &allocator) }?;
+		assert_eq!(&*s, "hello");
+		drop(s);
+
+		let s = unsafe { AllocatedString::from_ptr(ptr::null(), &allocator) }?;
+		assert_eq!(&*s, "");
+		drop(s);
+
+		assert!(unsafe { AllocatedString::from_ptr(alloc_str(&[0xff, 0xfe])?, &allocator) }.is_err());
+		Ok(())
 	}
 }

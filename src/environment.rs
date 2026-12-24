@@ -3,106 +3,112 @@
 //! With it, you can configure [default execution providers], enable/disable [telemetry], share a [global thread pool]
 //! across all sessions, or add a [custom logger].
 //!
-//! Environments can be set up via [`ort::init`](init):
+//! Environments can be set up via [`ort::init`]:
 //! ```no_run
 //! # use ort::ep;
 //! # fn main() -> ort::Result<()> {
-//! let env = ort::init()
+//! let _ = ort::init()
 //! 	.with_execution_providers([
 //! 		#[cfg(feature = "cuda")]
 //! 		ep::CUDA::default().build()
 //! 	])
-//! 	.build()?;
+//! 	.commit();
 //!
-//! // create sessions, etc...
+//! // ... do other ort things now that our environment is set up...
 //! # Ok(())
 //! # }
 //! ```
 //!
 //! With the `load-dynamic` feature, you can also load the runtime from a direct path to a DLL with
-//! [`ort::init_from`](init_from):
+//! [`ort::init_from`]:
 //!
 //! ```ignore
 //! # use ort::ep;
 //! # fn main() -> ort::Result<()> {
 //! let lib_path = std::env::current_exe().unwrap().parent().unwrap().join("lib");
-//! let env = ort::init_from(lib_path.join("onnxruntime.dll"))?
+//! let _ = ort::init_from(lib_path.join("onnxruntime.dll"))?
 //! 	.with_execution_providers([
 //! 		#[cfg(feature = "cuda")]
 //! 		ep::CUDA::default().build()
 //! 	])
-//! 	.build()?;
+//! 	.commit();
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! If you don't configure an environment, one will be created with default settings at the first creation of a session.
+//! The environment can't be re-configured after one is committed, so it's important `ort::init` comes before any other
+//! `ort` API for the config to take effect. Authors of libraries using `ort` should **never** have the library
+//! configure the environment itself; allow the application developer to do that themselves if they wish.
 //!
 //! [default execution providers]: EnvironmentBuilder::with_execution_providers
 //! [telemetry]: EnvironmentBuilder::with_telemetry
 //! [global thread pool]: EnvironmentBuilder::with_global_thread_pool
 //! [custom logger]: EnvironmentBuilder::with_logger
 
-use alloc::{
-	boxed::Box,
-	string::String,
-	sync::{Arc, Weak}
-};
+use alloc::{boxed::Box, string::String, sync::Arc};
 use core::{
 	any::Any,
 	ffi::c_void,
 	fmt,
-	mem::forget,
-	ptr::{self, NonNull}
+	mem::{ManuallyDrop, forget},
+	panic::AssertUnwindSafe,
+	ptr::{self, NonNull},
+	sync::atomic::{AtomicBool, Ordering}
 };
-#[cfg(all(feature = "api-22", feature = "std"))]
+#[cfg(feature = "std")]
 use std::path::Path;
 
 use smallvec::SmallVec;
 
 use crate::{
-	AsPointer,
+	AsPointer, Error, ErrorCode,
 	ep::ExecutionProviderDispatch,
-	error::{Error, Result},
-	logging::{LogLevel, LoggerFunction},
+	error::Result,
+	logging::{LogLevel, Logger, default_log_level, env_logger},
 	ortsys,
-	util::{OnceLock, STACK_EXECUTION_PROVIDERS, run_on_drop, with_cstr}
+	util::{Mutex, OnceLock, STACK_EXECUTION_PROVIDERS, catch_unwind, run_on_drop, with_cstr}
 };
 
-static CURRENT_ENV: OnceLock<Weak<EnvironmentInner>> = OnceLock::new();
+static CURRENT_ENV: OnceLock<Arc<Environment>> = OnceLock::new();
+static BUILD_LOCK: Mutex<()> = Mutex::new(());
 
-pub(crate) struct EnvironmentInner {
-	pub(crate) ptr: NonNull<ort_sys::OrtEnv>,
-	execution_providers: SmallVec<[ExecutionProviderDispatch; STACK_EXECUTION_PROVIDERS]>,
-	has_global_threadpool: bool,
-	_thread_manager: Option<Arc<dyn Any>>,
-	_logger: Option<Box<LoggerFunction>>
-}
-
-unsafe impl Send for EnvironmentInner {}
-unsafe impl Sync for EnvironmentInner {}
-
-/// Holds a handle to an **environment**, a shared global configuration for all [`Session`](crate::session::Session)s in
-/// the process.
+/// Holds shared global configuration for all [`Session`](crate::session::Session)s in the process.
 ///
 /// See the [module-level documentation][self] for more information on environments. To create an environment, see
-/// [`EnvironmentBuilder`].
-#[derive(Clone)]
-pub struct Environment(Arc<EnvironmentInner>);
+/// [`ort::init`](init) & [`ort::init_from`](init_from).
+pub struct Environment {
+	execution_providers: SmallVec<[ExecutionProviderDispatch; STACK_EXECUTION_PROVIDERS]>,
+	ptr: NonNull<ort_sys::OrtEnv>,
+	has_global_threadpool: bool,
+	devices_lock: Mutex<()>,
+	_thread_manager: Option<Arc<dyn Any>>,
+	_logger: Option<Box<Arc<dyn Logger>>>
+}
+
+unsafe impl Send for Environment {}
+unsafe impl Sync for Environment {}
 
 impl Environment {
-	pub(crate) fn current() -> Option<Environment> {
-		CURRENT_ENV.get().and_then(Weak::upgrade).map(Environment)
-	}
+	/// Returns a handle to the currently active `Environment`. If one has not yet been [committed][commit] (or an old
+	/// environment has fallen out of usage), a new environment will be created & committed.
+	///
+	/// [commit]: EnvironmentBuilder::commit
+	pub fn current() -> Result<Arc<Environment>, Error> {
+		pre_commit();
 
-	pub(crate) fn weak(&self) -> Weak<EnvironmentInner> {
-		Arc::downgrade(&self.0)
+		CURRENT_ENV
+			.get_or_try_init(|| EnvironmentBuilder::new().create_environment())
+			.map(Arc::clone)
 	}
 
 	/// Sets the global log level.
 	///
 	/// ```
-	/// # use ort::logging::LogLevel;
+	/// # use ort::{environment::Environment, logging::LogLevel};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
+	/// let env = Environment::current()?;
+	///
 	/// env.set_log_level(LogLevel::Warning);
 	/// # Ok(())
 	/// # }
@@ -115,7 +121,7 @@ impl Environment {
 
 	/// Returns the execution providers configured by [`EnvironmentBuilder::with_execution_providers`].
 	pub fn execution_providers(&self) -> &[ExecutionProviderDispatch] {
-		&self.0.execution_providers
+		&self.execution_providers
 	}
 
 	/// Registers an execution provider plugin from the given `path`. Execution providers from the plugin can then be
@@ -125,25 +131,27 @@ impl Environment {
 	/// EP library to create virtual [devices](crate::device).
 	///
 	/// ```no_run
-	/// # use ort::{session::Session, memory::DeviceType};
+	/// # use ort::{environment::Environment, session::Session, memory::DeviceType};
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
+	/// let env = Environment::current()?;
 	/// env.register_ep_library("CUDA", "/path/to/onnxruntime_providers_cuda.dll")?;
 	///
-	/// let mut session = Session::builder(&env)?
+	/// let session = Session::builder()?
 	/// 	// plugin EPs go through the device API, not the traditional `ort::ep` API
 	/// 	.with_devices(env.devices().filter(|dev| dev.hardware_device().ty() == DeviceType::GPU), None)?
 	/// 	.commit_from_file("tests/data/upsample.onnx")?;
 	/// # Ok(())
 	/// # }
 	/// ```
-	#[cfg(all(feature = "api-22", feature = "std"))]
-	#[cfg_attr(docsrs, doc(cfg(all(feature = "api-22", feature = "std"))))]
+	#[cfg(feature = "std")]
+	#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 	pub fn register_ep_library<P: AsRef<Path>>(&self, name: impl Into<String>, path: P) -> Result<()> {
 		let name = name.into();
 		let path = crate::util::path_to_os_char(path);
+		let _devices_guard = self.devices_lock.lock();
 		with_cstr(name.as_bytes(), &|name| {
-			// this internally grabs a mutex so its fine for this function to take &self
+			// this internally grabs a mutex so its fine for this function to take &self (but we still need
+			// `_devices_guard` because *reading* devices doesn't lock)
 			ortsys![unsafe RegisterExecutionProviderLibrary(self.ptr().cast_mut(), name.as_ptr(), path.as_ptr())?];
 			Ok(())
 		})?;
@@ -155,7 +163,7 @@ impl Environment {
 	/// ```
 	/// # use ort::environment::Environment;
 	/// # fn main() -> ort::Result<()> {
-	/// # let env = ort::test_util::test_env().clone();
+	/// let env = Environment::current()?;
 	/// for device in env.devices() {
 	/// 	let hardware_device = device.hardware_device();
 	/// 	println!(
@@ -170,15 +178,18 @@ impl Environment {
 	/// # Ok(())
 	/// # }
 	/// ```
-	#[cfg(feature = "api-22")]
-	#[cfg_attr(docsrs, doc(cfg(feature = "api-22")))]
 	pub fn devices(&self) -> impl DoubleEndedIterator<Item = crate::device::Device<'_>> + '_ {
-		let mut ptrs = ptr::dangling();
+		let mut ptrs = ptr::null();
 		let mut len = 0;
-		// returns an error in minimal build because its unsupported. ignore & return empty iterator in that case
-		let _ = ortsys![@ort: unsafe GetEpDevices(self.ptr().cast_mut(), &mut ptrs, &mut len) as Result];
-		unsafe { core::slice::from_raw_parts(ptrs, len) }
-			.to_vec() // `register_ep_library` (&self) could reallocate the underlying std::vector
+		let devices = {
+			let _devices_guard = self.devices_lock.lock();
+			// returns an error in minimal build because its unsupported. ignore & return empty iterator in that case
+			match ortsys![@ort: unsafe GetEpDevices(self.ptr().cast_mut(), &mut ptrs, &mut len) as Result] {
+				Ok(()) if !ptrs.is_null() && len != 0 => unsafe { core::slice::from_raw_parts(ptrs, len) }.to_vec(),
+				_ => alloc::vec::Vec::new()
+			}
+		};
+		devices
 			.into_iter()
 			.filter_map(|c| NonNull::new(c.cast_mut()))
 			.map(crate::device::Device::new)
@@ -186,28 +197,28 @@ impl Environment {
 
 	#[inline]
 	pub(crate) fn has_global_threadpool(&self) -> bool {
-		self.0.has_global_threadpool
+		self.has_global_threadpool
 	}
 }
 
 impl fmt::Debug for Environment {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("Environment").field("ptr", &self.0.ptr).finish_non_exhaustive()
+		f.debug_struct("Environment").field("ptr", &self.ptr).finish_non_exhaustive()
 	}
 }
 
 impl AsPointer for Environment {
 	type Sys = ort_sys::OrtEnv;
-
 	fn ptr(&self) -> *const Self::Sys {
-		self.0.ptr.as_ptr()
+		self.ptr.as_ptr()
 	}
+	private_impl!();
 }
 
-impl Drop for EnvironmentInner {
+impl Drop for Environment {
 	fn drop(&mut self) {
-		ortsys![unsafe ReleaseEnv(self.ptr.as_ptr())];
-		crate::logging::drop!(Environment, self.ptr);
+		ortsys![unsafe ReleaseEnv(self.ptr_mut())];
+		crate::logging::drop!(Environment, self.ptr());
 	}
 }
 
@@ -236,7 +247,7 @@ impl GlobalThreadPoolOptions {
 	/// parallelizable branches.
 	///
 	/// [wpe]: crate::session::builder::SessionBuilder::with_parallel_execution
-	pub fn with_inter_threads(mut self, num_threads: usize) -> Result<Self> {
+	pub fn with_inter_threads(&mut self, num_threads: usize) -> Result<&mut Self> {
 		ortsys![unsafe SetGlobalInterOpNumThreads(self.ptr_mut(), num_threads as _)?];
 		Ok(self)
 	}
@@ -244,7 +255,7 @@ impl GlobalThreadPoolOptions {
 	/// Configure the number of threads used for parallelization *within a single operation*.
 	///
 	/// A value of `0` will use the default thread count (likely determined by the logical core count of the system).
-	pub fn with_intra_threads(mut self, num_threads: usize) -> Result<Self> {
+	pub fn with_intra_threads(&mut self, num_threads: usize) -> Result<&mut Self> {
 		ortsys![unsafe SetGlobalIntraOpNumThreads(self.ptr_mut(), num_threads as _)?];
 		Ok(self)
 	}
@@ -254,12 +265,12 @@ impl GlobalThreadPoolOptions {
 	///
 	/// If there is always work to do (i.e. if sessions are constantly running inference non-stop), allowing spinning is
 	/// faster. Otherwise, spinning increases CPU usage, so it is recommended to disable it when use is infrequent.
-	pub fn with_spin_control(mut self, spin_control: bool) -> Result<Self> {
+	pub fn with_spin_control(&mut self, spin_control: bool) -> Result<&mut Self> {
 		ortsys![unsafe SetGlobalSpinControl(self.ptr_mut(), if spin_control { 1 } else { 0 })?];
 		Ok(self)
 	}
 
-	pub fn with_intra_affinity(mut self, affinity: impl AsRef<str>) -> Result<Self> {
+	pub fn with_intra_affinity(&mut self, affinity: impl AsRef<str>) -> Result<&mut Self> {
 		let ptr = self.ptr_mut();
 		with_cstr(affinity.as_ref().as_bytes(), &|affinity| {
 			ortsys![unsafe SetGlobalIntraOpThreadAffinity(ptr, affinity.as_ptr())?];
@@ -274,15 +285,15 @@ impl GlobalThreadPoolOptions {
 	/// [Subnormal floats](https://en.wikipedia.org/wiki/Subnormal_number) are extremely small numbers very close to zero.
 	/// Operations involving subnormal numbers can be very slow; enabling this flag will instead treat them as `0.0`,
 	/// giving faster & more consistent performance, but lower accuracy (in cases where subnormals are involved).
-	pub fn with_flush_to_zero(mut self) -> Result<Self> {
+	pub fn with_flush_to_zero(&mut self) -> Result<&mut Self> {
 		ortsys![unsafe SetGlobalDenormalAsZero(self.ptr_mut())?];
 		Ok(self)
 	}
 
 	/// Use a custom [thread manager](ThreadManager) to spawn threads for the global thread pool.
-	pub fn with_thread_manager<T: ThreadManager + Any + 'static>(mut self, manager: T) -> Result<Self> {
+	pub fn with_thread_manager<T: ThreadManager + Any + 'static>(&mut self, manager: T) -> Result<&mut Self> {
 		let manager = Arc::new(manager);
-		ortsys![unsafe SetGlobalCustomThreadCreationOptions(self.ptr_mut(), (&*manager as *const T as *mut T).cast())?];
+		ortsys![unsafe SetGlobalCustomThreadCreationOptions(self.ptr_mut(), (Arc::into_raw(Arc::clone(&manager)) as *mut T).cast())?];
 		ortsys![unsafe SetGlobalCustomCreateThreadFn(self.ptr_mut(), Some(thread_create::<T>))?];
 		ortsys![unsafe SetGlobalCustomJoinThreadFn(self.ptr_mut(), Some(thread_join::<T>))?];
 		self.thread_manager = Some(manager as Arc<dyn Any>);
@@ -292,10 +303,10 @@ impl GlobalThreadPoolOptions {
 
 impl AsPointer for GlobalThreadPoolOptions {
 	type Sys = ort_sys::OrtThreadingOptions;
-
 	fn ptr(&self) -> *const Self::Sys {
 		self.ptr
 	}
+	private_impl!();
 }
 
 impl Drop for GlobalThreadPoolOptions {
@@ -335,7 +346,7 @@ impl Drop for GlobalThreadPoolOptions {
 /// 		}))
 /// 	}
 ///
-/// 	fn join(thread: Self::Thread) -> ort::Result<()> {
+/// 	fn join(&self, thread: Self::Thread) -> ort::Result<()> {
 /// 		let _ = thread.join();
 /// 		Ok(())
 /// 	}
@@ -345,7 +356,7 @@ impl Drop for GlobalThreadPoolOptions {
 /// [session]: crate::session::builder::SessionBuilder::with_thread_manager
 pub trait ThreadManager: Send + Sync {
 	/// A handle to a spawned thread; used to [`join`](ThreadManager::join) it later.
-	type Thread;
+	type Thread: Send;
 
 	/// Spawns a thread.
 	///
@@ -353,7 +364,21 @@ pub trait ThreadManager: Send + Sync {
 	fn create(&self, work: impl FnOnce() + Send + 'static) -> crate::Result<Self::Thread>;
 
 	/// Wait for the thread to finish, like [`std::thread::JoinHandle::join`].
-	fn join(thread: Self::Thread) -> crate::Result<()>;
+	fn join(&self, thread: Self::Thread) -> crate::Result<()>;
+}
+
+struct ManagedThread<T: ThreadManager> {
+	thread: T::Thread,
+	manager: Arc<T>,
+	finished: Arc<AtomicBool>
+}
+
+struct FinishOnDrop(Arc<AtomicBool>);
+
+impl Drop for FinishOnDrop {
+	fn drop(&mut self) {
+		self.0.store(true, Ordering::Release);
+	}
 }
 
 pub(crate) unsafe extern "C" fn thread_create<T: ThreadManager + Any>(
@@ -366,19 +391,24 @@ pub(crate) unsafe extern "C" fn thread_create<T: ThreadManager + Any>(
 
 	let ort_worker_fn_param = SendablePtr(ort_worker_fn_param);
 
+	let finished = Arc::new(AtomicBool::new(false));
+	let finish_guard = FinishOnDrop(Arc::clone(&finished));
+
+	let manager = ManuallyDrop::new(unsafe { Arc::from_raw(ort_custom_thread_creation_options.cast::<T>()) });
 	let runner = || {
-		let manager = unsafe { &mut *ort_custom_thread_creation_options.cast::<T>() };
-		<T as ThreadManager>::create(manager, move || {
+		<T as ThreadManager>::create(&manager, move || {
+			let _finish_guard = finish_guard;
 			let p = ort_worker_fn_param;
 			unsafe { (ort_thread_worker_fn)(p.0) }
 		})
 	};
-	#[cfg(not(feature = "std"))]
-	let res = Result::<_, crate::Error>::Ok(runner()); // dumb hack
-	#[cfg(feature = "std")]
-	let res = std::panic::catch_unwind(runner);
+	let res = catch_unwind(AssertUnwindSafe(runner));
 	match res {
-		Ok(Ok(thread)) => (Box::leak(Box::new(thread)) as *mut <T as ThreadManager>::Thread)
+		Ok(Ok(thread)) => (Box::leak(Box::new(ManagedThread {
+			thread,
+			manager: Arc::clone(&manager),
+			finished
+		})) as *mut ManagedThread<T>)
 			.cast_const()
 			.cast::<ort_sys::OrtCustomHandleType>(),
 		Ok(Err(e)) => {
@@ -395,10 +425,23 @@ pub(crate) unsafe extern "C" fn thread_create<T: ThreadManager + Any>(
 }
 
 pub(crate) unsafe extern "C" fn thread_join<T: ThreadManager + Any>(ort_custom_thread_handle: ort_sys::OrtCustomThreadHandle) {
-	let handle = unsafe { Box::from_raw(ort_custom_thread_handle.cast_mut().cast::<<T as ThreadManager>::Thread>()) };
-	if let Err(e) = <T as ThreadManager>::join(*handle) {
+	let handle = unsafe { Box::from_raw(ort_custom_thread_handle.cast_mut().cast::<ManagedThread<T>>()) };
+	let ManagedThread { thread, manager, finished } = *handle;
+
+	if let Err(e) = catch_unwind(AssertUnwindSafe(|| <T as ThreadManager>::join(&manager, thread)))
+		.map_err(|_| Error::new_with_code(ErrorCode::RuntimeException, "Panicked while trying to join thread"))
+	{
 		crate::error!("Failed to join thread using manager: {e}");
 		let _ = e;
+	}
+
+	// dont trust `ThreadManager::join` to have actually waited for the thread to finish since it may have failed or the
+	// thread may be detached; ONNX Runtime *needs* the thread to actually be finished by the time we return
+	while !finished.load(Ordering::Acquire) {
+		#[cfg(feature = "std")]
+		std::thread::sleep(core::time::Duration::from_millis(1));
+		#[cfg(not(feature = "std"))]
+		core::hint::spin_loop();
 	}
 }
 
@@ -408,31 +451,25 @@ pub struct EnvironmentBuilder {
 	telemetry: bool,
 	execution_providers: SmallVec<[ExecutionProviderDispatch; STACK_EXECUTION_PROVIDERS]>,
 	global_thread_pool_options: Option<GlobalThreadPoolOptions>,
-	logger: Option<LoggerFunction>
+	logger: Option<Arc<dyn Logger>>
 }
 
 impl EnvironmentBuilder {
 	pub(crate) fn new() -> Self {
-		#[cfg(all(feature = "std", target_arch = "x86_64"))]
-		{
-			if ort_sys::USING_PYKE_BINARIES && !std::is_x86_feature_detected!("avx2") {
-				eprintln!(
-					"WARNING: This CPU does not support AVX2, which is required by ort's prebuilt ONNX Runtime binaries. The app will likely crash with an illegal instruction error; use a custom build of ONNX Runtime to fix."
-				);
-			}
-		}
-
 		EnvironmentBuilder {
 			name: String::from("default"),
 			telemetry: true,
 			execution_providers: SmallVec::new(),
 			global_thread_pool_options: None,
+			#[cfg(feature = "tracing")]
+			logger: Some(Arc::new(crate::logging::TracingLogger)),
+			#[cfg(not(feature = "tracing"))]
 			logger: None
 		}
 	}
 
 	/// Configure the environment with a given name for logging purposes.
-	#[must_use]
+	#[must_use = "commit() must be called in order for the environment to take effect"]
 	pub fn with_name<S>(mut self, name: S) -> Self
 	where
 		S: Into<String>
@@ -459,7 +496,7 @@ impl EnvironmentBuilder {
 	/// More details can be found in the `_telemetry.js` file in the root of the `ort-web` crate.
 	///
 	/// [etw]: https://github.com/microsoft/onnxruntime/blob/v1.31.0/onnxruntime/core/platform/windows/telemetry.cc
-	#[must_use]
+	#[must_use = "commit() must be called in order for the environment to take effect"]
 	pub fn with_telemetry(mut self, enable: bool) -> Self {
 		self.telemetry = enable;
 		self
@@ -468,21 +505,21 @@ impl EnvironmentBuilder {
 	/// Sets a list of execution providers which all sessions created in this environment will register.
 	///
 	/// If a session is created in this environment with [`SessionBuilder::with_execution_providers`], those EPs
-	/// will be registered first, before the environment's EPs.
+	/// will take precedence over the environment's EPs.
 	///
 	/// Execution providers will only work if the corresponding Cargo feature is enabled and ONNX Runtime was built
 	/// with support for the corresponding execution provider. Execution providers that do not have their corresponding
 	/// feature enabled will emit a warning.
 	///
 	/// [`SessionBuilder::with_execution_providers`]: crate::session::builder::SessionBuilder::with_execution_providers
-	#[must_use]
+	#[must_use = "commit() must be called in order for the environment to take effect"]
 	pub fn with_execution_providers(mut self, execution_providers: impl AsRef<[ExecutionProviderDispatch]>) -> Self {
 		self.execution_providers = execution_providers.as_ref().into();
 		self
 	}
 
 	/// Enables the global thread pool for this environment.
-	#[must_use]
+	#[must_use = "commit() must be called in order for the environment to take effect"]
 	pub fn with_global_thread_pool(mut self, options: GlobalThreadPoolOptions) -> Self {
 		self.global_thread_pool_options = Some(options);
 		self
@@ -490,51 +527,51 @@ impl EnvironmentBuilder {
 
 	/// Configures the environment to use a custom logger function.
 	///
-	/// ```no_run
+	/// ```
 	/// # fn main() -> ort::Result<()> {
 	/// use std::sync::Arc;
 	///
-	/// let env = ort::init()
-	/// 	.with_logger(Arc::new(
-	/// 		|level: ort::logging::LogLevel, category: &str, id: &str, code_location: &str, message: &str| {
-	/// 			// ...
-	/// 		}
-	/// 	))
-	/// 	.build()?;
+	/// use ort::logging::{LogLevel, LogRecord, Logger};
+	///
+	/// struct MyLogger;
+	///
+	/// impl Logger for MyLogger {
+	/// 	fn level(&self) -> LogLevel {
+	/// 		LogLevel::Verbose
+	/// 	}
+	/// 	fn log(&self, record: &LogRecord<'_>) {
+	/// 		println!("{}", record.message);
+	/// 	}
+	/// }
+	///
+	/// let _ = ort::init().with_logger(MyLogger).commit();
 	/// # 	Ok(())
 	/// # }
 	/// ```
-	#[must_use]
-	pub fn with_logger(mut self, logger: LoggerFunction) -> Self {
-		self.logger = Some(logger);
+	pub fn with_logger<L: Logger + 'static>(mut self, logger: L) -> Self {
+		self.logger = Some(Arc::new(logger) as _);
 		self
 	}
 
-	/// Builds the environment.
-	pub fn build(self) -> Result<Environment> {
+	pub(crate) fn create_environment(&self) -> Result<Arc<Environment>> {
+		let _build_guard = BUILD_LOCK.lock();
+
 		if CURRENT_ENV.get().is_some() {
 			return Err(Error::new("only one environment is allowed per process"));
 		}
 
-		// The logger is passed to ONNX Runtime by pointer, so it needs a stable address that lives as long as the
-		// environment.
-		let logger_fn = self.logger.clone().map(Box::new);
-		let logger = logger_fn
-			.as_deref()
-			.map(|c| (crate::logging::custom_logger as ort_sys::OrtLoggingFunction, c as *const LoggerFunction as *mut c_void));
-		#[cfg(feature = "tracing")]
-		let logger = logger.or(Some((crate::logging::tracing_logger, ptr::null_mut())));
+		let logger = self.logger.clone().map(Box::new);
 
 		let env_ptr = with_cstr(self.name.as_bytes(), &|name| {
 			let mut env_ptr: *mut ort_sys::OrtEnv = ptr::null_mut();
 			#[allow(clippy::collapsible_else_if)]
 			if let Some(thread_pool_options) = self.global_thread_pool_options.as_ref() {
-				if let Some((log_fn, log_ptr)) = logger {
+				if let Some(logger) = &logger {
 					ortsys![
 						unsafe CreateEnvWithCustomLoggerAndGlobalThreadPools(
-							log_fn,
-							log_ptr,
-							ort_sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_VERBOSE,
+							env_logger,
+							&**logger as *const Arc<dyn Logger> as *mut c_void,
+							logger.level().into(),
 							name.as_ptr(),
 							thread_pool_options.ptr(),
 							&mut env_ptr
@@ -545,7 +582,7 @@ impl EnvironmentBuilder {
 				} else {
 					ortsys![
 						unsafe CreateEnvWithGlobalThreadPools(
-							crate::logging::default_log_level(),
+							default_log_level(),
 							name.as_ptr(),
 							thread_pool_options.ptr(),
 							&mut env_ptr
@@ -555,12 +592,12 @@ impl EnvironmentBuilder {
 					Ok(env_ptr)
 				}
 			} else {
-				if let Some((log_fn, log_ptr)) = logger {
+				if let Some(logger) = &logger {
 					ortsys![
 						unsafe CreateEnvWithCustomLogger(
-							log_fn,
-							log_ptr,
-							ort_sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_VERBOSE,
+							env_logger,
+							&**logger as *const Arc<dyn Logger> as *mut c_void,
+							logger.level().into(),
 							name.as_ptr(),
 							&mut env_ptr
 						)?;
@@ -570,7 +607,7 @@ impl EnvironmentBuilder {
 				} else {
 					ortsys![
 						unsafe CreateEnv(
-							crate::logging::default_log_level(),
+							default_log_level(),
 							name.as_ptr(),
 							&mut env_ptr
 						)?;
@@ -592,39 +629,82 @@ impl EnvironmentBuilder {
 		forget(_guard);
 
 		crate::logging::create!(Environment, env_ptr);
-
-		let inner = Arc::new(EnvironmentInner {
+		Ok(Arc::new(Environment {
 			execution_providers: self.execution_providers.clone(),
 			ptr: env_ptr,
 			has_global_threadpool: self.global_thread_pool_options.is_some(),
+			devices_lock: Mutex::new(()),
 			_thread_manager: self
 				.global_thread_pool_options
 				.as_ref()
 				.and_then(|options| options.thread_manager.clone()),
-			_logger: logger_fn
-		});
-		CURRENT_ENV.try_insert_with(|| Arc::downgrade(&inner));
-		Ok(Environment(inner))
+			_logger: logger
+		}))
+	}
+
+	/// Commit the environment, returning it.
+	///
+	/// Errors if the environment couldn't be created or if an environment already exists.
+	pub fn commit(&self) -> Result<Arc<Environment>, Error> {
+		pre_commit();
+
+		let mut container = Some(self);
+		match CURRENT_ENV.get_or_try_init(|| {
+			let builder = unsafe { container.take().unwrap_unchecked() };
+			match builder.create_environment() {
+				Ok(env) => Ok(env),
+				Err(e) => {
+					container = Some(builder);
+					Err(e)
+				}
+			}
+		}) {
+			Ok(env) => {
+				if container.is_some() {
+					return Err(Error::new("An environment already exists"));
+				}
+				Ok(Arc::clone(env))
+			}
+			Err(e) => Err(e)
+		}
+	}
+}
+
+fn pre_commit() {
+	#[cfg(all(feature = "std", target_arch = "x86_64"))]
+	{
+		if ort_sys::USING_PYKE_BINARIES && !std::is_x86_feature_detected!("avx2") {
+			eprintln!(
+				"WARNING: This CPU does not support AVX2, which is required by ort's prebuilt ONNX Runtime binaries. The app will likely crash with an illegal instruction error; use a custom build of ONNX Runtime to fix."
+			);
+		}
 	}
 }
 
 /// Creates an ONNX Runtime environment.
 ///
-/// ```no_run
+/// ```
 /// # use ort::ep;
 /// # fn main() -> ort::Result<()> {
-/// let env = ort::init()
+/// let _ = ort::init()
 /// 	.with_execution_providers([
 /// 		#[cfg(feature = "cuda")]
 /// 		ep::CUDA::default().build()
 /// 	])
-/// 	.build()?;
+/// 	.commit();
 /// # Ok(())
 /// # }
 /// ```
 ///
+/// # Notes
+/// - It is not required to call this function. If this is not called by the time any other `ort` APIs are used, a
+///   default environment will be created.
+/// - **Library crates that use `ort` shouldn't create their own environment.** Let downstream applications create it.
+/// - In order for environment settings to apply, this must be called **before** you use other APIs like [`Session`],
+///   and you *must* call `.commit()` on the builder returned by this function.
+///
 /// [`Session`]: crate::session::Session
-#[must_use = "an environment is required to create sessions"]
+#[must_use = "commit() must be called in order for the environment to take effect"]
 pub fn init() -> EnvironmentBuilder {
 	EnvironmentBuilder::new()
 }
@@ -638,21 +718,91 @@ pub fn init() -> EnvironmentBuilder {
 /// # use ort::ep;
 /// # fn main() -> Result<(), ort::LoadDynamicError> {
 /// let lib_path = std::env::current_exe().unwrap().parent().unwrap().join("lib");
-/// let env = ort::init_from(lib_path.join("onnxruntime.dll"))?
+/// let _ = ort::init_from(lib_path.join("onnxruntime.dll"))?
 /// 	.with_execution_providers([
 /// 		#[cfg(feature = "cuda")]
 /// 		ep::CUDA::default().build()
 /// 	])
-/// 	.build()?;
+/// 	.commit();
 /// # Ok(())
 /// # }
 /// ```
 ///
+/// # Notes
+/// - In order for environment settings to apply, this must be called **before** you use other APIs like [`Session`],
+///   and you *must* call `.commit()` on the builder returned by this function.
+///
 /// [`Session`]: crate::session::Session
 #[cfg(all(feature = "load-dynamic", not(all(target_family = "wasm", target_os = "unknown"))))]
 #[cfg_attr(docsrs, doc(cfg(feature = "load-dynamic")))]
-#[must_use = "an environment is required to create sessions"]
+#[must_use = "commit() must be called in order for the environment to take effect"]
 pub fn init_from<P: AsRef<std::path::Path>>(path: P) -> Result<EnvironmentBuilder, crate::LoadDynamicError> {
-	crate::load_dynamic::init(path.as_ref())?;
+	if !crate::load_dynamic::init(path.as_ref())? {
+		return Err(crate::LoadDynamicError::new(crate::LoadDynamicErrorKind::AlreadyInit, None));
+	}
 	Ok(EnvironmentBuilder::new())
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+	use alloc::sync::Arc;
+	use core::sync::atomic::{AtomicUsize, Ordering};
+	use std::thread::{self, JoinHandle};
+
+	use super::ThreadManager;
+	use crate::{Error, Result, memory::Allocator, session::Session, value::Tensor};
+
+	enum Behavior {
+		FailCreate,
+		PanicOnCreate,
+		FailJoin
+	}
+
+	struct MisbehavingThreadManager {
+		behavior: Behavior,
+		joined: Arc<AtomicUsize>
+	}
+
+	impl ThreadManager for MisbehavingThreadManager {
+		type Thread = JoinHandle<()>;
+
+		fn create(&self, work: impl FnOnce() + Send + 'static) -> Result<Self::Thread> {
+			match self.behavior {
+				Behavior::FailCreate => Err(Error::new("no threads today")),
+				Behavior::PanicOnCreate => panic!("no threads today"),
+				Behavior::FailJoin => Ok(thread::spawn(work))
+			}
+		}
+
+		fn join(&self, thread: Self::Thread) -> Result<()> {
+			let _ = thread.join();
+			self.joined.fetch_add(1, Ordering::AcqRel);
+			Err(Error::new("joined but complaining about it"))
+		}
+	}
+
+	fn commit(behavior: Behavior, joined: &Arc<AtomicUsize>) -> Result<Session> {
+		Session::builder()?
+			.with_intra_threads(2)?
+			.with_thread_manager(MisbehavingThreadManager { behavior, joined: Arc::clone(joined) })?
+			.commit_from_file("tests/data/upsample.onnx")
+	}
+
+	#[test]
+	fn test_thread_manager_create_failure() {
+		let joined = Arc::new(AtomicUsize::new(0));
+		assert!(commit(Behavior::FailCreate, &joined).is_err());
+		assert!(commit(Behavior::PanicOnCreate, &joined).is_err());
+		assert_eq!(joined.load(Ordering::Acquire), 0);
+	}
+
+	#[test]
+	fn test_thread_manager_join_failure() -> Result<()> {
+		let joined = Arc::new(AtomicUsize::new(0));
+		let session = commit(Behavior::FailJoin, &joined)?;
+		session.run(crate::inputs![Tensor::<f32>::new(&Allocator::default(), [1_usize, 8, 8, 3])?])?;
+		drop(session);
+		assert_eq!(joined.load(Ordering::Acquire), 1);
+		Ok(())
+	}
 }

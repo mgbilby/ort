@@ -15,7 +15,7 @@ use crate::{Result, error::IntoStatus};
 // `Operator` itself isn't dyn-compatible, which we'd need for some methods, so we have to manually emulate `dyn` for
 // those.
 struct OperatorVTable {
-	create_kernel: for<'attr> fn(*const (), attributes: &KernelContext<'attr>) -> crate::Result<Box<dyn Kernel + 'attr>>,
+	create_kernel: fn(*const (), attributes: &KernelContext) -> crate::Result<Box<dyn Kernel>>,
 	infer_shape: fn(*const (), ctx: &mut ShapeInferenceContext) -> crate::Result<()>,
 	versions: fn(*const ()) -> RangeInclusive<u32>,
 	drop: fn(*mut ())
@@ -28,7 +28,7 @@ struct DynOperator {
 
 impl DynOperator {
 	pub fn create<O: Operator>(op: O) -> DynOperator {
-		fn create_kernel<'attr, O: Operator>(op: *const (), attributes: &KernelContext<'attr>) -> crate::Result<Box<dyn Kernel + 'attr>> {
+		fn create_kernel<O: Operator>(op: *const (), attributes: &KernelContext) -> crate::Result<Box<dyn Kernel>> {
 			let op = unsafe { &*op.cast::<O>() };
 			op.create_kernel(attributes).map(|k| Box::new(k) as Box<dyn Kernel>)
 		}
@@ -56,7 +56,7 @@ impl DynOperator {
 	}
 
 	#[inline(always)]
-	pub fn create_kernel<'attr>(&self, attributes: &KernelContext<'attr>) -> crate::Result<Box<dyn Kernel + 'attr>> {
+	pub fn create_kernel(&self, attributes: &KernelContext) -> crate::Result<Box<dyn Kernel>> {
 		(self.vtable.create_kernel)(self.op, attributes)
 	}
 	#[inline(always)]
@@ -112,9 +112,12 @@ pub(super) fn erase<O: Operator + 'static>(operator: O) -> Result<ErasedOperator
 		Ok(()).into_status()
 	}
 
-	unsafe extern "system" fn compute_kernel(kernel_ptr: *mut ort_sys::c_void, context: *mut ort_sys::OrtKernelContext) -> ort_sys::OrtStatusPtr {
-		let context = ComputeContext::new(context);
-		unsafe { &mut *kernel_ptr.cast::<Box<dyn Kernel>>() }.compute(&context).into_status()
+	unsafe extern "system" fn compute_kernel<O: Operator + ?Sized>(
+		kernel_ptr: *mut ort_sys::c_void,
+		context: *mut ort_sys::OrtKernelContext
+	) -> ort_sys::OrtStatusPtr {
+		let context = ComputeContext::new(context, O::ALIASES.iter().map(|(_, o)| *o as usize).collect());
+		unsafe { &*kernel_ptr.cast::<Box<dyn Kernel>>() }.compute(&context).into_status()
 	}
 
 	unsafe extern "system" fn destroy_kernel(op_kernel: *mut ort_sys::c_void) {
@@ -237,7 +240,6 @@ pub(super) fn erase<O: Operator + 'static>(operator: O) -> Result<ErasedOperator
 	}
 
 	/// Writes `pairs` into two newly allocated arrays for ONNX Runtime and returns how many there are.
-	#[cfg(feature = "api-18")]
 	unsafe fn write_index_pairs(pairs: &[(u32, u32)], input_index: *mut *mut core::ffi::c_int, output_index: *mut *mut core::ffi::c_int) -> usize {
 		unsafe {
 			// ONNX Runtime only calls the release function if the list isn't empty, and allocating 0 bytes is UB
@@ -248,10 +250,15 @@ pub(super) fn erase<O: Operator + 'static>(operator: O) -> Result<ErasedOperator
 				return 0;
 			}
 
-			*input_index = alloc::alloc::alloc(index_pairs_layout(pairs.len())).cast();
-			*output_index = alloc::alloc::alloc(index_pairs_layout(pairs.len())).cast();
+			let layout = index_pairs_layout(pairs.len());
+			*input_index = alloc::alloc::alloc(layout).cast();
+			*output_index = alloc::alloc::alloc(layout).cast();
 
 			let (input_index, output_index) = (*input_index, *output_index);
+			if input_index.is_null() || output_index.is_null() {
+				alloc::alloc::handle_alloc_error(layout);
+			}
+
 			for (i, &(input, output)) in pairs.iter().enumerate() {
 				*input_index.add(i) = input as _;
 				*output_index.add(i) = output as _;
@@ -260,7 +267,6 @@ pub(super) fn erase<O: Operator + 'static>(operator: O) -> Result<ErasedOperator
 		pairs.len()
 	}
 
-	#[cfg(feature = "api-18")]
 	unsafe fn free_index_pairs(len: usize, input_index: *mut core::ffi::c_int, output_index: *mut core::ffi::c_int) {
 		unsafe {
 			alloc::alloc::dealloc(input_index.cast(), index_pairs_layout(len));
@@ -268,12 +274,10 @@ pub(super) fn erase<O: Operator + 'static>(operator: O) -> Result<ErasedOperator
 		}
 	}
 
-	#[cfg(feature = "api-18")]
 	fn index_pairs_layout(len: usize) -> Layout {
 		unsafe { Layout::from_size_align_unchecked(size_of::<u32>() * len, align_of::<u32>()) }
 	}
 
-	#[cfg(feature = "api-18")]
 	unsafe extern "system" fn get_may_inplace<O: Operator + 'static>(
 		input_index: *mut *mut core::ffi::c_int,
 		output_index: *mut *mut core::ffi::c_int
@@ -281,17 +285,14 @@ pub(super) fn erase<O: Operator + 'static>(operator: O) -> Result<ErasedOperator
 		unsafe { write_index_pairs(O::INPLACES, input_index, output_index) }
 	}
 
-	#[cfg(feature = "api-18")]
 	unsafe extern "system" fn release_may_inplace<O: Operator + 'static>(input_index: *mut core::ffi::c_int, output_index: *mut core::ffi::c_int) {
 		unsafe { free_index_pairs(O::INPLACES.len(), input_index, output_index) }
 	}
 
-	#[cfg(feature = "api-18")]
 	unsafe extern "system" fn get_may_alias<O: Operator + 'static>(input_index: *mut *mut core::ffi::c_int, output_index: *mut *mut core::ffi::c_int) -> usize {
 		unsafe { write_index_pairs(O::ALIASES, input_index, output_index) }
 	}
 
-	#[cfg(feature = "api-18")]
 	unsafe extern "system" fn release_may_alias<O: Operator + 'static>(input_index: *mut core::ffi::c_int, output_index: *mut core::ffi::c_int) {
 		unsafe { free_index_pairs(O::ALIASES.len(), input_index, output_index) }
 	}
@@ -318,15 +319,11 @@ pub(super) fn erase<O: Operator + 'static>(operator: O) -> Result<ErasedOperator
 			GetVariadicOutputMinArity: Some(get_variadic_output_min_arity),
 			InferOutputShapeFn: Some(infer_output_shape),
 			KernelCompute: None,
-			KernelComputeV2: Some(compute_kernel),
+			KernelComputeV2: Some(compute_kernel::<O>),
 			KernelDestroy: Some(destroy_kernel),
-			#[cfg(feature = "api-18")]
 			GetMayInplace: Some(get_may_inplace::<O>),
-			#[cfg(feature = "api-18")]
 			ReleaseMayInplace: Some(release_may_inplace::<O>),
-			#[cfg(feature = "api-18")]
 			GetAliasMap: Some(get_may_alias::<O>),
-			#[cfg(feature = "api-18")]
 			ReleaseAliasMap: Some(release_may_alias::<O>)
 		},
 		name,
@@ -337,7 +334,7 @@ pub(super) fn erase<O: Operator + 'static>(operator: O) -> Result<ErasedOperator
 	})
 }
 
-#[cfg(all(test, feature = "api-18"))]
+#[cfg(test)]
 mod tests {
 	use alloc::boxed::Box;
 	use core::{ffi::c_int, ptr, slice};
@@ -351,7 +348,7 @@ mod tests {
 	struct Pairs<const N: usize>;
 
 	impl<const N: usize> Operator for Pairs<N> {
-		type Kernel<'attr> = BoxedKernel<'attr>;
+		type Kernel = BoxedKernel;
 
 		const INPLACES: &[(u32, u32)] = [(0, 0), (1, 0)].split_at(N).0;
 		const ALIASES: &[(u32, u32)] = [(1, 0), (0, 0)].split_at(N).0;
@@ -368,7 +365,7 @@ mod tests {
 			[OperatorOutput::required(TensorElementType::Float32)]
 		}
 
-		fn create_kernel<'attr>(&self, _: &KernelContext<'attr>) -> crate::Result<Self::Kernel<'attr>> {
+		fn create_kernel(&self, _: &KernelContext) -> crate::Result<Self::Kernel> {
 			Ok(Box::new(|_: &ComputeContext| Ok(())))
 		}
 	}

@@ -1,7 +1,7 @@
-use alloc::{borrow::Cow, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::ops::Deref;
 
-use crate::value::{DynValueTypeMarker, Value, ValueRef, ValueRefMut, ValueTypeMarker};
+use crate::value::{DynValueTypeMarker, Outlet, Value, ValueRef, ValueRefMut, ValueTypeMarker};
 
 pub enum SessionInputValue<'v> {
 	ViewMut(ValueRefMut<'v, DynValueTypeMarker>),
@@ -42,43 +42,105 @@ impl<'v, T: ValueTypeMarker + ?Sized> From<&'v Value<T>> for SessionInputValue<'
 	}
 }
 
-/// The inputs to a [`Session::run`] call.
-///
-/// [`Session::run`]: crate::session::Session::run
-pub enum SessionInputs<'i, 'v, const N: usize = 0> {
-	ValueMap(Vec<(Cow<'i, str>, SessionInputValue<'v>)>),
-	ValueSlice(&'i [SessionInputValue<'v>]),
-	ValueArray([SessionInputValue<'v>; N])
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum InputName<'i> {
+	Borrowed(&'i str),
+	Arc(Arc<str>)
 }
 
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
-impl<'i, 'v, K: Into<Cow<'i, str>>, V: Into<SessionInputValue<'v>>> From<std::collections::HashMap<K, V>> for SessionInputs<'i, 'v> {
-	fn from(val: std::collections::HashMap<K, V>) -> Self {
-		SessionInputs::ValueMap(val.into_iter().map(|(k, v)| (k.into(), v.into())).collect())
+impl AsRef<str> for InputName<'_> {
+	fn as_ref(&self) -> &str {
+		match self {
+			Self::Arc(s) => s,
+			Self::Borrowed(s) => s
+		}
 	}
 }
 
-impl<'i, 'v, K: Into<Cow<'i, str>>, V: Into<SessionInputValue<'v>>> From<Vec<(K, V)>> for SessionInputs<'i, 'v> {
+impl Deref for InputName<'_> {
+	type Target = str;
+
+	fn deref(&self) -> &Self::Target {
+		self.as_ref()
+	}
+}
+
+impl<'i> From<&'i str> for InputName<'i> {
+	fn from(value: &'i str) -> Self {
+		Self::Borrowed(value)
+	}
+}
+impl From<String> for InputName<'_> {
+	fn from(value: String) -> Self {
+		Self::Arc(value.into())
+	}
+}
+impl From<&Arc<str>> for InputName<'_> {
+	fn from(value: &Arc<str>) -> Self {
+		Self::Arc(Arc::clone(value))
+	}
+}
+impl From<Arc<str>> for InputName<'_> {
+	fn from(value: Arc<str>) -> Self {
+		Self::Arc(value)
+	}
+}
+
+pub(crate) enum SessionInputsContainer<'i, 'v, const N: usize = 0> {
+	Map(Vec<(InputName<'i>, SessionInputValue<'v>)>),
+	Slice(&'i [SessionInputValue<'v>]),
+	Array([SessionInputValue<'v>; N])
+}
+
+impl<'i, 'v, const N: usize> SessionInputsContainer<'i, 'v, N> {
+	pub(crate) fn names<C: FromIterator<InputName<'i>>>(&self, inputs: &[Outlet]) -> C {
+		match self {
+			SessionInputsContainer::Slice(_) | SessionInputsContainer::Array(_) => inputs.iter().map(|i| i.name().into()).collect(),
+			SessionInputsContainer::Map(v) => v.iter().map(|(k, _)| k.clone()).collect()
+		}
+	}
+
+	pub(crate) fn values<'s, C: FromIterator<&'s SessionInputValue<'v>>>(&'s self) -> C {
+		match self {
+			SessionInputsContainer::Slice(v) => v.iter().collect(),
+			SessionInputsContainer::Array(v) => v.iter().collect(),
+			SessionInputsContainer::Map(v) => v.iter().map(|(_, v)| v).collect()
+		}
+	}
+}
+
+/// The inputs to a [`Session::run`] call.
+///
+/// [`Session::run`]: crate::session::Session::run
+pub struct SessionInputs<'i, 'v, const N: usize = 0>(pub(crate) SessionInputsContainer<'i, 'v, N>);
+
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+impl<'i, 'v, K: Into<InputName<'i>>, V: Into<SessionInputValue<'v>>> From<std::collections::HashMap<K, V>> for SessionInputs<'i, 'v> {
+	fn from(val: std::collections::HashMap<K, V>) -> Self {
+		SessionInputs(SessionInputsContainer::Map(val.into_iter().map(|(k, v)| (k.into(), v.into())).collect()))
+	}
+}
+
+impl<'i, 'v, K: Into<InputName<'i>>, V: Into<SessionInputValue<'v>>> From<Vec<(K, V)>> for SessionInputs<'i, 'v> {
 	fn from(val: Vec<(K, V)>) -> Self {
-		SessionInputs::ValueMap(val.into_iter().map(|(k, v)| (k.into(), v.into())).collect())
+		SessionInputs(SessionInputsContainer::Map(val.into_iter().map(|(k, v)| (k.into(), v.into())).collect()))
 	}
 }
 
 impl<'i, 'v> From<&'i [SessionInputValue<'v>]> for SessionInputs<'i, 'v> {
 	fn from(val: &'i [SessionInputValue<'v>]) -> Self {
-		SessionInputs::ValueSlice(val)
+		SessionInputs(SessionInputsContainer::Slice(val))
 	}
 }
 
 impl<'v, const N: usize> From<[SessionInputValue<'v>; N]> for SessionInputs<'_, 'v, N> {
 	fn from(val: [SessionInputValue<'v>; N]) -> Self {
-		SessionInputs::ValueArray(val)
+		SessionInputs(SessionInputsContainer::Array(val))
 	}
 }
 
-/// Construct the inputs to a session ([`SessionInputs`]) from either an array or a named map of values
-/// ([`SessionInputValue`]s).
+/// Construct the inputs to a session from either an array or a named map of values.
 ///
 /// # Examples
 ///
@@ -89,8 +151,7 @@ impl<'v, const N: usize> From<[SessionInputValue<'v>; N]> for SessionInputs<'_, 
 /// # use ndarray::Array1;
 /// # use ort::{value::Tensor, session::{builder::GraphOptimizationLevel, Session}};
 /// # fn main() -> Result<(), Box<dyn Error>> {
-/// # 	let env = ort::test_util::test_env().clone();
-/// # 	let mut session = Session::builder(&env)?.commit_from_file("model.onnx")?;
+/// # 	let session = Session::builder()?.commit_from_file("model.onnx")?;
 /// let _ = session.run(ort::inputs![Tensor::from_array(([5], vec![1, 2, 3, 4, 5]))?])?;
 /// # 	Ok(())
 /// # }
@@ -103,8 +164,7 @@ impl<'v, const N: usize> From<[SessionInputValue<'v>; N]> for SessionInputs<'_, 
 /// # use ndarray::Array1;
 /// # use ort::{value::Tensor, session::{builder::GraphOptimizationLevel, Session}};
 /// # fn main() -> Result<(), Box<dyn Error>> {
-/// # 	let env = ort::test_util::test_env().clone();
-/// # 	let mut session = Session::builder(&env)?.commit_from_file("model.onnx")?;
+/// # 	let session = Session::builder()?.commit_from_file("model.onnx")?;
 /// let _ = session.run(ort::inputs! {
 /// 	"tokens" => Tensor::from_array(([5], vec![1, 2, 3, 4, 5]))?
 /// })?;
@@ -119,24 +179,23 @@ impl<'v, const N: usize> From<[SessionInputValue<'v>; N]> for SessionInputs<'_, 
 /// # use ndarray::Array1;
 /// # use ort::{value::Tensor, session::{builder::GraphOptimizationLevel, Session}};
 /// # fn main() -> Result<(), Box<dyn Error>> {
-/// # 	let env = ort::test_util::test_env().clone();
-/// # 	let mut session = Session::builder(&env)?.commit_from_file("model.onnx")?;
+/// # 	let session = Session::builder()?.commit_from_file("model.onnx")?;
 /// # 	let model_layers = 12;
-/// let mut my_inputs = ort::inputs![
-/// 	"input_ids" => Tensor::from_array((vec![1, 1i64], vec![0]))?,
-/// 	"position_ids" => Tensor::from_array((vec![1, 1i64], vec![0]))?,
-/// ];
-/// for layer in 0..model_layers {
-/// 	my_inputs.push((
-///     	format!("past_key_values.{}.key", layer).into(),
-/// 	    Tensor::from_array(((), vec![1i64]))?.into(),
-/// 	));
-/// 	my_inputs.push((
-///     	format!("past_key_values.{}.value", layer).into(),
-///     	Tensor::from_array(((), vec![1i64]))?.into(),
-/// 	));
-/// }
-/// let _outputs = session.run(my_inputs)?;
+/// 	let mut my_inputs = ort::inputs![
+/// 		"input_ids" => Tensor::from_array((vec![1, 1i64], vec![0]))?,
+/// 		"position_ids" => Tensor::from_array((vec![1, 1i64], vec![0]))?,
+/// 	];
+/// 	for layer in 0..model_layers {
+/// 		my_inputs.push((
+/// 	    	format!("past_key_values.{}.key", layer).into(),
+/// 		    Tensor::from_array(((), vec![1i64]))?.into(),
+/// 		));
+/// 		my_inputs.push((
+/// 	    	format!("past_key_values.{}.value", layer).into(),
+/// 	    	Tensor::from_array(((), vec![1i64]))?.into(),
+/// 		));
+/// 	}
+/// 	let _outputs = session.run(my_inputs)?;
 /// # 	Ok(())
 /// # }
 /// ```
@@ -146,7 +205,7 @@ macro_rules! inputs {
 		[$($crate::__private::core::convert::Into::<$crate::session::SessionInputValue<'_>>::into($v)),+]
 	);
 	($($n:expr => $v:expr),+ $(,)?) => (
-		vec![$(($crate::__private::alloc::borrow::Cow::<str>::from($n), $crate::session::SessionInputValue::<'_>::from($v)),)+]
+		vec![$(($crate::__private::alloc::sync::Arc::<str>::from($n), $crate::session::SessionInputValue::<'_>::from($v)),)+]
 	);
 }
 

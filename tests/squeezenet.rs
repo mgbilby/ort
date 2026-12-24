@@ -9,20 +9,20 @@ use ndarray::s;
 use ort::{
 	Error, inputs,
 	session::{Session, builder::GraphOptimizationLevel},
-	util::ArrayExt,
 	value::TensorRef
 };
+use ort_test_util::{download_model, softmax};
 
 #[test]
 fn squeezenet_mushroom() -> ort::Result<()> {
 	const IMAGE_TO_LOAD: &str = "mushroom.png";
 
-	let env = ort::init().with_name("integration_test").build()?;
+	let _ = ort::init().with_name("integration_test").commit();
 
-	let mut session = Session::builder(&env)?
+	let session = Session::builder()?
 		.with_optimization_level(GraphOptimizationLevel::Level1)?
 		.with_intra_threads(1)?
-		.commit_from_url("https://cdn.pyke.io/0/pyke:ort-rs/example-models@0.0.0/squeezenet.onnx")
+		.commit_from_file(download_model("https://cdn.pyke.io/0/pyke:ort-rs/example-models@0.0.0/squeezenet.onnx")?)
 		.expect("Could not download model from file");
 
 	let class_labels = get_imagenet_labels()?;
@@ -77,9 +77,7 @@ fn squeezenet_mushroom() -> ort::Result<()> {
 
 	// Downloaded model does not have a softmax as final layer; call softmax on second axis
 	// and iterate on resulting probabilities, creating an index to later access labels.
-	let mut probabilities: Vec<(usize, f32)> = outputs[0]
-		.try_extract_array()?
-		.softmax(ndarray::Axis(1))
+	let mut probabilities: Vec<(usize, f32)> = softmax(outputs[0].try_extract_array()?, ndarray::Axis(1))
 		.iter()
 		.copied()
 		.enumerate()

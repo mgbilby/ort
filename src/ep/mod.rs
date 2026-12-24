@@ -3,17 +3,18 @@
 //! Sessions can be configured with execution providers via [`SessionBuilder::with_execution_providers`]:
 //!
 //! ```no_run
-//! # use ort::{ep, session::Session};
-//! # fn main() -> ort::Result<()> {
-//! # let env = ort::test_util::test_env().clone();
-//! let session = Session::builder(&env)?
-//! 	.with_execution_providers([
-//! 		#[cfg(feature = "cuda")]
-//! 		ep::CUDA::default().build()
-//! 	])?
-//! 	.commit_from_file("model.onnx")?;
-//! # Ok(())
-//! # }
+//! use ort::{ep, session::Session};
+//!
+//! fn main() -> ort::Result<()> {
+//! 	let session = Session::builder()?
+//! 		.with_execution_providers([
+//! 			#[cfg(feature = "cuda")]
+//! 			ep::CUDA::default().build()
+//! 		])?
+//! 		.commit_from_file("model.onnx")?;
+//!
+//! 	Ok(())
+//! }
 //! ```
 
 use alloc::{ffi::CString, string::ToString, sync::Arc, vec::Vec};
@@ -65,7 +66,13 @@ pub trait ExecutionProvider: Send + Sync {
 pub trait ArbitrarilyConfigurableExecutionProvider: Sized {
 	fn options_mut(&mut self) -> &mut ExecutionProviderOptions;
 
-	fn with_arbitrary_config(mut self, key: impl ToString, value: impl ToString) -> Self {
+	/// Sets the option `key` to `value`.
+	///
+	/// # Safety
+	/// Usage of this function is usually safe, but some EPs have options whose value is the address of something to be
+	/// used by ONNX Runtime (e.g. a compute stream or device context). In those cases, you must ensure the object being
+	/// pointed to outlives the environment/session configured to use this execution provider.
+	unsafe fn with_arbitrary_config(mut self, key: impl ToString, value: impl ToString) -> Self {
 		self.options_mut().set(key.to_string(), value.to_string());
 		self
 	}
@@ -84,7 +91,7 @@ impl<E: SimpleExecutionProvider> ExecutionProvider for E {
 	fn register(&self, session_builder: &mut SessionBuilder) -> Result<()> {
 		let ffi_options = self.options().to_ffi();
 		// 1.22 lets us use canonical EP names instead of the weird short names. Prefer those for clarity.
-		let name = CString::new(if cfg!(feature = "api-22") { Self::CANONICAL_NAME } else { Self::SHORT_NAME }).expect("EP name has no NUL");
+		let name = CString::new(Self::CANONICAL_NAME).expect("EP name has no NUL");
 		ortsys![unsafe SessionOptionsAppendExecutionProvider(
 			session_builder.ptr_mut(),
 			name.as_ptr(),
@@ -92,6 +99,8 @@ impl<E: SimpleExecutionProvider> ExecutionProvider for E {
 			ffi_options.value_ptrs(),
 			ffi_options.len(),
 		)?];
+		// TODO: check these
+		session_builder.record_execution_provider(false);
 		Ok(())
 	}
 }
@@ -99,6 +108,7 @@ impl<E: SimpleExecutionProvider> ExecutionProvider for E {
 struct ExecutionProviderVTable {
 	name: &'static str,
 	register: fn(*const (), session_builder: &mut SessionBuilder) -> Result<()>,
+	clone: fn(*const ()),
 	drop: fn(*mut ())
 }
 
@@ -115,7 +125,7 @@ pub struct ExecutionProviderDispatch {
 
 impl Clone for ExecutionProviderDispatch {
 	fn clone(&self) -> Self {
-		unsafe { Arc::increment_strong_count(self.ep) };
+		(self.vtable.clone)(self.ep);
 
 		ExecutionProviderDispatch {
 			ep: self.ep,
@@ -136,7 +146,9 @@ impl ExecutionProviderDispatch {
 			let ep = unsafe { &*ep.cast::<E>() };
 			ep.register(session_builder)
 		}
-
+		fn clone<E: ExecutionProvider>(ep: *const ()) {
+			unsafe { Arc::increment_strong_count(ep.cast::<E>()) };
+		}
 		fn ep_drop<E: ExecutionProvider>(ep: *mut ()) {
 			let _ = unsafe { Arc::from_raw(ep.cast::<E>()) };
 		}
@@ -146,6 +158,7 @@ impl ExecutionProviderDispatch {
 			vtable: &ExecutionProviderVTable {
 				name: E::NAME,
 				register: register::<E>,
+				clone: clone::<E>,
 				drop: ep_drop::<E>
 			},
 			error_on_failure: false
@@ -204,12 +217,19 @@ impl fmt::Display for ArenaExtendStrategy {
 }
 
 #[derive(Default, Debug, Clone)]
-pub struct ExecutionProviderOptions(MiniMap<CString, CString>);
+pub struct ExecutionProviderOptions(MiniMap<CString, CString, 2>);
 
 impl ExecutionProviderOptions {
-	pub fn set(&mut self, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
+	pub(crate) fn set(&mut self, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
 		self.0
 			.insert(CString::new(key).expect("unexpected nul in key string"), CString::new(value).expect("unexpected nul in value string"));
+	}
+
+	pub(crate) fn get(&self, key: &str) -> Option<&str> {
+		self.0
+			.iter()
+			.find(|(k, _)| k.as_bytes() == key.as_bytes())
+			.and_then(|(_, v)| v.to_str().ok())
 	}
 
 	#[allow(unused)]
@@ -248,7 +268,7 @@ macro_rules! define_ep_register {
 		let $symbol = unsafe {
 			let dylib = $crate::load_dynamic::G_ORT_LIB.get().expect("dylib not yet initialized");
 			let symbol: ::core::result::Result<
-				::libloading::Symbol<unsafe extern "C" fn($($id: $type),*) -> $rt>,
+				::libloading::Symbol<unsafe extern "system" fn($($id: $type),*) -> $rt>,
 				::libloading::Error
 			> = dylib.get(stringify!($symbol).as_bytes());
 			match symbol {
@@ -259,7 +279,7 @@ macro_rules! define_ep_register {
 			}
 		};
 		#[cfg(not(all(feature = "load-dynamic", not(all(target_family = "wasm", target_os = "unknown")))))]
-		unsafe extern "C" {
+		unsafe extern "system" {
 			fn $symbol($($id: $type),*) -> $rt;
 		}
 	};
@@ -270,7 +290,7 @@ pub(crate) use define_ep_register;
 /// Registers an EP whose options go through a `Create*ProviderOptions` struct, filled via `Update*ProviderOptions`.
 #[allow(unused)]
 macro_rules! register_with_options_struct {
-	($options:expr, $session_builder:expr, $ty:ty, $create:ident, $update:ident, $release:ident, $append:ident) => {{
+	($options:expr, $session_builder:expr, $ty:ty, $create:ident, $update:ident, $release:ident, $append:ident, $concurrent_runs:expr) => {{
 		let mut options: *mut $ty = ::core::ptr::null_mut();
 		$crate::ortsys![unsafe $create(&mut options)?];
 		let _guard = $crate::util::run_on_drop(|| $crate::ortsys![unsafe $release(options)]);
@@ -278,6 +298,7 @@ macro_rules! register_with_options_struct {
 		let ffi_options = $options.to_ffi();
 		$crate::ortsys![unsafe $update(options, ffi_options.key_ptrs(), ffi_options.value_ptrs(), ffi_options.len())?];
 		$crate::ortsys![unsafe $append($session_builder.ptr_mut(), options)?];
+		$session_builder.record_execution_provider($concurrent_runs);
 		Ok(())
 	}};
 }
@@ -314,13 +335,13 @@ pub(crate) use impl_ep;
 macro_rules! define_options {
 	($(
         $(#[$attr:meta])*
-		$vis:vis fn $fn_name:ident(mut self, $arg_name:ident: $type:ty) -> Self = $opt_name:expr;
+		$vis:vis fn $fn_name:ident(mut self, $arg_name:ident: $($type:tt)*) -> Self = $opt_name:expr;
 	)*) => {
 		$(
 			$(#[$attr])*
 			#[must_use]
-			$vis fn $fn_name(mut self, $arg_name: $type) -> Self {
-				self.0.set($opt_name, define_options!(@to_str($arg_name: $type)));
+			$vis fn $fn_name(mut self, $arg_name: $($type)*) -> Self {
+				self.0.set($opt_name, define_options!(@to_str($arg_name: $($type)*)));
 				self
 			}
 		)*
@@ -385,7 +406,7 @@ pub trait ExecutionProviderResource {
 	fn id(&self) -> u32;
 
 	#[doc(hidden)]
-	fn convert(value: *const core::ffi::c_void) -> Self::Type;
+	unsafe fn convert(value: *const core::ffi::c_void) -> Self::Type;
 }
 
 pub mod cpu;
@@ -485,11 +506,11 @@ pub mod migraphx;
 #[cfg(feature = "migraphx")]
 #[cfg_attr(docsrs, doc(cfg(feature = "migraphx")))]
 pub use self::migraphx::MIGraphX;
-#[cfg(all(feature = "api-18", feature = "vitis"))]
-#[cfg_attr(docsrs, doc(cfg(all(feature = "api-18", feature = "vitis"))))]
+#[cfg(feature = "vitis")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vitis")))]
 pub mod vitis;
-#[cfg(all(feature = "api-18", feature = "vitis"))]
-#[cfg_attr(docsrs, doc(cfg(all(feature = "api-18", feature = "vitis"))))]
+#[cfg(feature = "vitis")]
+#[cfg_attr(docsrs, doc(cfg(feature = "vitis")))]
 pub use self::vitis::Vitis;
 #[cfg(feature = "rknpu")]
 #[cfg_attr(docsrs, doc(cfg(feature = "rknpu")))]

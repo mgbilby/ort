@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use super::{DataLoader, TrainerCallbacks};
 use crate::session::SessionInputs;
 
+#[non_exhaustive]
 pub enum EvaluationStrategy {
 	None,
 	Steps(usize),
@@ -25,6 +26,7 @@ impl EvaluationStrategy {
 	}
 }
 
+#[non_exhaustive]
 pub enum CheckpointStrategy {
 	None,
 	Steps(usize),
@@ -47,9 +49,9 @@ impl CheckpointStrategy {
 	}
 }
 
-pub struct TrainingArguments<I: Into<SessionInputs<'static, 'static, NI>>, L: Into<SessionInputs<'static, 'static, NL>>, const NI: usize, const NL: usize> {
-	pub(crate) loader: Box<dyn DataLoader<I, L>>,
-	pub(crate) eval_loader: Option<Box<dyn DataLoader<I, L>>>,
+pub struct TrainingArguments<I: Into<SessionInputs<'static, 'static, N>>, const N: usize> {
+	pub(crate) loader: Box<dyn DataLoader<I>>,
+	pub(crate) eval_loader: Option<Box<dyn DataLoader<I>>>,
 	pub(crate) eval_strategy: EvaluationStrategy,
 	pub(crate) ckpt_strategy: CheckpointStrategy,
 	pub(crate) ckpt_path: PathBuf,
@@ -61,10 +63,8 @@ pub struct TrainingArguments<I: Into<SessionInputs<'static, 'static, NI>>, L: In
 	pub(crate) callbacks: Vec<Box<dyn TrainerCallbacks>>
 }
 
-impl<I: Into<SessionInputs<'static, 'static, NI>>, L: Into<SessionInputs<'static, 'static, NL>>, const NI: usize, const NL: usize>
-	TrainingArguments<I, L, NI, NL>
-{
-	pub fn new<D: DataLoader<I, L> + 'static>(train_loader: D) -> Self {
+impl<I: Into<SessionInputs<'static, 'static, N>>, const N: usize> TrainingArguments<I, N> {
+	pub fn new<D: DataLoader<I> + 'static>(train_loader: D) -> Self {
 		Self {
 			loader: Box::new(train_loader),
 			eval_loader: None,
@@ -120,7 +120,7 @@ impl<I: Into<SessionInputs<'static, 'static, NI>>, L: Into<SessionInputs<'static
 		self
 	}
 
-	pub fn with_eval_loader<D: DataLoader<I, L> + 'static>(mut self, eval_loader: D) -> Self {
+	pub fn with_eval_loader<D: DataLoader<I> + 'static>(mut self, eval_loader: D) -> Self {
 		self.eval_loader = Some(Box::new(eval_loader));
 		self
 	}

@@ -1,6 +1,4 @@
 use alloc::{sync::Arc, vec::Vec};
-#[cfg(feature = "fetch-models")]
-use core::fmt::Write;
 use core::{
 	any::Any,
 	ffi::c_void,
@@ -10,37 +8,28 @@ use core::{
 };
 #[cfg(feature = "std")]
 use std::path::Path;
-#[cfg(feature = "fetch-models")]
-use std::path::PathBuf;
 
 use smallvec::SmallVec;
 
-#[cfg(feature = "api-22")]
-use super::EditableSession;
-use super::SessionBuilder;
+use super::{EditableSession, SessionBuilder};
 #[cfg(any(all(target_family = "wasm", target_os = "unknown"), feature = "std"))]
 use crate::error::{Error, ErrorCode};
 #[cfg(all(feature = "std", not(all(target_family = "wasm", target_os = "unknown"))))]
 use crate::util::OsCharArray;
 use crate::{
 	AsPointer,
+	editor::Model,
 	ep::apply_execution_providers,
 	error::Result,
 	memory::Allocator,
 	ortsys,
 	session::{InMemorySession, Outlet, Session, SharedSessionInner, io},
-	util::run_on_drop
+	util::{Mutex, MutexGuard, run_on_drop}
 };
 
-impl SessionBuilder {
-	/// Downloads a pre-trained ONNX model from the given URL and builds the session.
-	#[cfg(all(feature = "fetch-models", feature = "std", not(all(target_family = "wasm", target_os = "unknown"))))]
-	#[cfg_attr(docsrs, doc(cfg(all(feature = "fetch-models", feature = "std"))))]
-	pub fn commit_from_url(&mut self, model_url: impl AsRef<str>) -> Result<Session> {
-		let downloaded_path = download_model(model_url.as_ref())?;
-		self.commit_from_file(downloaded_path)
-	}
+const MODEL_BYTES_BORROWING_KEYS: [&str; 2] = ["session.use_ort_model_bytes_directly", "session.use_ort_model_bytes_for_initializers"];
 
+impl SessionBuilder {
 	/// Loads an ONNX model from a file and builds the session.
 	#[cfg(all(feature = "std", not(all(target_family = "wasm", target_os = "unknown"))))]
 	#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
@@ -61,6 +50,7 @@ impl SessionBuilder {
 	fn commit_from_file_inner(&mut self, model_path: &<OsCharArray as core::ops::Deref>::Target) -> Result<Session> {
 		self.pre_commit()?;
 
+		let _guard = self.lock_operator_registration();
 		let session_ptr = if let Some(prepacked_weights) = self.prepacked_weights.as_ref() {
 			let mut session_ptr = ptr::null_mut();
 			ortsys![unsafe CreateSessionWithPrepackedWeightsContainer(self.environment.ptr(), model_path.as_ptr(), self.ptr(), prepacked_weights.ptr().cast_mut(), &mut session_ptr)?; nonNull(session_ptr)];
@@ -70,28 +60,26 @@ impl SessionBuilder {
 			ortsys![unsafe CreateSession(self.environment.ptr(), model_path.as_ptr(), self.ptr(), &mut session_ptr)?; nonNull(session_ptr)];
 			session_ptr
 		};
+		drop(_guard);
 
-		self.commit_finalize(session_ptr)
+		self.commit_finalize(session_ptr, true)
 	}
 
-	/// Load an ONNX graph directly from memory and commit the session.
+	/// Load an ONNX graph from memory and commit the session
+	/// For `.ort` models, we enable `session.use_ort_model_bytes_directly`.
+	/// For more information, check [Load ORT format model from an in-memory byte array](https://onnxruntime.ai/docs/performance/model-optimizations/ort-format-models.html#load-ort-format-model-from-an-in-memory-byte-array).
 	///
-	/// For models in the `.ort` format, `session.use_ort_model_bytes_directly` is enabled, so no copy is performed. For
-	/// more information, see [the ONNX Runtime docs](https://onnxruntime.ai/docs/performance/model-optimizations/ort-format-models.html#load-ort-format-model-from-an-in-memory-byte-array).
-	///
-	/// If you need to store the model bytes and the [`InMemorySession`] in the same struct, there are crates that can
+	/// If you wish to store the model bytes and the [`InMemorySession`] in the same struct, look for crates that
 	/// facilitate creating self-referential structs, such as [`ouroboros`](https://github.com/joshua-maros/ouroboros).
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	pub fn commit_from_memory_directly<'m>(&mut self, model_bytes: &'m [u8]) -> Result<InMemorySession<'m>> {
-		const KEYS: [&str; 2] = ["session.use_ort_model_bytes_directly", "session.use_ort_model_bytes_for_initializers"];
-
 		// Enable zero-copy deserialization for models in `.ort` format, only for this commit; if left on, later
 		// `commit_from_memory` calls would borrow the model bytes without a lifetime tying the session to them.
-		for key in KEYS {
+		for key in MODEL_BYTES_BORROWING_KEYS {
 			let _ = self.add_config_entry(key, "1");
 		}
 		let session = self.commit_from_memory(model_bytes);
-		for key in KEYS {
+		for key in MODEL_BYTES_BORROWING_KEYS {
 			let _ = self.add_config_entry(key, "0");
 		}
 
@@ -104,10 +92,13 @@ impl SessionBuilder {
 	/// Load an ONNX graph from memory and commit the session.
 	#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 	pub fn commit_from_memory(&mut self, model_bytes: &[u8]) -> Result<Session> {
+		self.copy_model_bytes()?;
+
 		self.pre_commit()?;
 
 		let model_data = model_bytes.as_ptr().cast::<c_void>();
 		let model_data_length = model_bytes.len();
+		let _guard = self.lock_operator_registration();
 		let session_ptr = if let Some(prepacked_weights) = self.prepacked_weights.as_ref() {
 			let mut session_ptr = ptr::null_mut();
 			ortsys![
@@ -123,8 +114,9 @@ impl SessionBuilder {
 			];
 			session_ptr
 		};
+		drop(_guard);
 
-		self.commit_finalize(session_ptr)
+		self.commit_finalize(session_ptr, true)
 	}
 
 	/// Downloads a pre-trained ONNX model from the given URL and builds the session.
@@ -140,7 +132,7 @@ impl SessionBuilder {
 			return Err(Error::new(alloc::format!("Session creation failed with unknown error")));
 		};
 
-		self.commit_finalize(session_ptr)
+		self.commit_finalize(session_ptr, true)
 	}
 
 	/// Load an ONNX graph from memory and commit the session.
@@ -156,12 +148,53 @@ impl SessionBuilder {
 			return Err(Error::new(alloc::format!("Session creation failed with unknown error")));
 		};
 
-		self.commit_finalize(session_ptr)
+		self.commit_finalize(session_ptr, true)
+	}
+
+	pub fn commit_from_model(&mut self, model: &Model) -> Result<Session> {
+		self.pre_commit()?;
+
+		model.ensure_has_graph()?;
+
+		let mut session_ptr = ptr::null_mut();
+		let _guard = self.lock_operator_registration();
+		ortsys![@editor:
+			unsafe CreateSessionFromModel(
+				self.environment.ptr(),
+				model.ptr(),
+				self.ptr(),
+				&mut session_ptr
+			)?;
+			nonNull(session_ptr)
+		];
+		drop(_guard);
+		self.model_extras.extend(model._extras.iter().cloned());
+		self.commit_finalize(session_ptr, true)
+	}
+
+	/// Ensures that ONNX Runtime copies a model loaded from memory, overriding `use_ort_model_bytes_directly`
+	/// or similar keys the user might have set.
+	pub(crate) fn copy_model_bytes(&mut self) -> Result<()> {
+		for key in MODEL_BYTES_BORROWING_KEYS {
+			self.add_config_entry(key, "0")?;
+		}
+		Ok(())
+	}
+
+	/// Custom operator registration mutates a process-wide map (for whatever reason) without any synchronization, so we
+	/// have to do that synchronization ourselves. This needs to be held while doing anything like creating a session
+	pub(crate) fn lock_operator_registration(&self) -> Option<MutexGuard<'static, ()>> {
+		static OPERATOR_REGISTRATION: Mutex<()> = Mutex::new(());
+		if !self.operator_domains.is_empty() || self.has_operator_libraries {
+			Some(OPERATOR_REGISTRATION.lock())
+		} else {
+			None
+		}
 	}
 
 	pub(crate) fn pre_commit(&mut self) -> Result<()> {
 		if !self.no_env_eps {
-			let env = self.environment.clone();
+			let env = Arc::clone(&self.environment); // dumb borrowck hack
 			apply_execution_providers(self, env.execution_providers(), "environment")?;
 		}
 
@@ -172,20 +205,8 @@ impl SessionBuilder {
 		Ok(())
 	}
 
-	pub(crate) fn commit_finalize(&self, ptr: NonNull<ort_sys::OrtSession>) -> Result<Session> {
-		// Release the session if anything below fails; `SharedSessionInner` takes over once it's built.
-		let session_guard = run_on_drop(|| ortsys![unsafe ReleaseSession(ptr.as_ptr())]);
-
-		let allocator = match &self.memory_info {
-			Some(info) => {
-				let mut allocator_ptr: *mut ort_sys::OrtAllocator = ptr::null_mut();
-				ortsys![unsafe CreateAllocator(ptr.as_ptr(), info.ptr(), &mut allocator_ptr)?; nonNull(allocator_ptr)];
-				unsafe { Allocator::from_raw(allocator_ptr, false) }
-			}
-			None => Allocator::default()
-		};
-
-		// Extract input and output properties
+	pub(crate) fn session_outlets(ptr: NonNull<ort_sys::OrtSession>) -> Result<(Vec<Outlet>, Vec<Outlet>)> {
+		let allocator = Allocator::default();
 		let num_inputs = io::extract_io_count(ortsys![SessionGetInputCount], ptr)?;
 		let num_outputs = io::extract_io_count(ortsys![SessionGetOutputCount], ptr)?;
 		let inputs = (0..num_inputs)
@@ -194,13 +215,14 @@ impl SessionBuilder {
 		let outputs = (0..num_outputs)
 			.map(|i| io::extract_output(ptr, &allocator, i))
 			.collect::<Result<Vec<Outlet>>>()?;
+		Ok((inputs, outputs))
+	}
 
-		#[cfg(feature = "api-23")]
-		let (inputs_memory_info, outputs_memory_info) = (
-			io::extract_io_memory_info(ortsys![SessionGetMemoryInfoForInputs], ptr, &inputs)?,
-			io::extract_io_memory_info(ortsys![SessionGetMemoryInfoForOutputs], ptr, &outputs)?
-		);
+	pub(crate) fn commit_finalize(&self, ptr: NonNull<ort_sys::OrtSession>, initialized: bool) -> Result<Session> {
+		// Release the session if anything below fails; `SharedSessionInner` takes over once it's built.
+		let session_guard = run_on_drop(|| ortsys![unsafe ReleaseSession(ptr.as_ptr())]);
 
+		let (inputs, outputs) = Self::session_outlets(ptr)?;
 		let extras = self.extras();
 
 		mem::forget(session_guard);
@@ -209,11 +231,14 @@ impl SessionBuilder {
 		Ok(Session {
 			inner: Arc::new(SharedSessionInner {
 				session_ptr: ptr,
-				allocator,
-				#[cfg(feature = "api-23")]
-				inputs_memory_info,
-				#[cfg(feature = "api-23")]
-				outputs_memory_info,
+				initialized,
+				exclusive_runs: self.exclusive_runs,
+				#[cfg(all(feature = "std", not(all(target_family = "wasm", target_os = "unknown"))))]
+				run_queue: Default::default(),
+				#[cfg(all(feature = "std", not(all(target_family = "wasm", target_os = "unknown"))))]
+				async_runs: Default::default(),
+				#[cfg(not(feature = "std"))]
+				run_lock: crate::util::Mutex::new(()),
 				_extras: extras,
 				_environment: self.environment.clone()
 			}),
@@ -239,11 +264,18 @@ impl SessionBuilder {
 		if let Some(logger) = self.logger.clone() {
 			extras.push(logger as Arc<dyn Any>);
 		}
+		if !self.external_initializer_buffers.is_empty() {
+			// needed in case the user sets `session.use_external_initializer_file_buffers_directly`
+			extras.push(Arc::new(self.external_initializer_buffers.clone()) as Arc<dyn Any>);
+		}
+		for extra in self.model_extras.iter().cloned() {
+			extras.push(extra);
+		}
 		extras
 	}
 
-	#[cfg(all(feature = "std", feature = "api-22"))]
-	#[cfg_attr(docsrs, doc(cfg(all(feature = "std", feature = "api-22"))))]
+	#[cfg(feature = "std")]
+	#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 	pub fn edit_from_file<P>(&mut self, model_filepath: P) -> Result<EditableSession<'_>>
 	where
 		P: AsRef<Path>
@@ -251,6 +283,7 @@ impl SessionBuilder {
 		let mut session_ptr: *mut ort_sys::OrtSession = ptr::null_mut();
 		let model_path = crate::util::path_to_os_char(model_filepath);
 
+		let _guard = self.lock_operator_registration();
 		ortsys![@editor:
 			unsafe CreateModelEditorSession(
 				self.environment.ptr(),
@@ -260,15 +293,17 @@ impl SessionBuilder {
 			)?;
 			nonNull(session_ptr)
 		];
+		drop(_guard);
 
 		EditableSession::new(session_ptr, self)
 	}
 
-	#[cfg(feature = "api-22")]
-	#[cfg_attr(docsrs, doc(cfg(feature = "api-22")))]
 	pub fn edit_from_memory(&mut self, model_bytes: &[u8]) -> Result<EditableSession<'_>> {
+		self.copy_model_bytes()?;
+
 		let mut session_ptr: *mut ort_sys::OrtSession = ptr::null_mut();
 
+		let _guard = self.lock_operator_registration();
 		ortsys![@editor:
 			unsafe CreateModelEditorSessionFromArray(
 				self.environment.ptr(),
@@ -279,89 +314,69 @@ impl SessionBuilder {
 			)?;
 			nonNull(session_ptr)
 		];
+		drop(_guard);
 
 		EditableSession::new(session_ptr, self)
 	}
 }
 
-#[cfg(all(feature = "fetch-models", feature = "std", not(all(target_family = "wasm", target_os = "unknown"))))]
-fn download_model(url: &str) -> Result<PathBuf> {
-	use ureq::{
-		config::Config,
-		tls::{RootCerts, TlsConfig, TlsProvider}
-	};
+#[cfg(all(test, feature = "std", not(all(target_family = "wasm", target_os = "unknown"))))]
+mod tests {
+	use std::fs;
 
-	let mut download_dir = ort_sys::internal::dirs::cache_dir()
-		.expect("could not determine cache directory")
-		.join("models");
-	if std::fs::create_dir_all(&download_dir).is_err() {
-		download_dir = std::env::current_dir().expect("Failed to obtain current working directory");
+	use crate::{ErrorCode, Result, session::Session, value::Tensor};
+
+	#[test]
+	fn test_commit_from_memory_copies() -> Result<()> {
+		let mut model_bytes = fs::read("tests/data/add_constant.ort").expect("failed to read model");
+		let input = Tensor::<f32>::from_array(([64_usize], vec![1.0; 64]))?;
+
+		let session = Session::builder()?
+			.with_config_entry("session.use_ort_model_bytes_directly", "1")?
+			.with_config_entry("session.use_ort_model_bytes_for_initializers", "1")?
+			.commit_from_memory(&model_bytes)?;
+		model_bytes.fill(0);
+		drop(model_bytes);
+
+		let outputs = session.run(crate::inputs![&input])?;
+		let expected = (1..=64).map(|x| x as f32).collect::<Vec<_>>();
+		assert_eq!(outputs["y"].try_extract_tensor::<f32>()?.1, expected);
+
+		Ok(())
 	}
 
-	let model_filename = <sha2::Sha256 as sha2::Digest>::digest(url).into_iter().fold(String::new(), |mut s, b| {
-		let _ = write!(&mut s, "{:02x}", b);
-		s
-	});
-	let model_filepath = download_dir.join(&model_filename);
-	if model_filepath.exists() {
-		crate::info!(model_filepath = format!("{}", model_filepath.display()).as_str(), "Model already exists, skipping download");
-		Ok(model_filepath)
-	} else {
-		crate::info!(model_filepath = format!("{}", model_filepath.display()).as_str(), url = format!("{url:?}").as_str(), "Downloading model");
+	#[test]
+	fn test_commit_missing_file() -> Result<()> {
+		let err = Session::builder()?
+			.commit_from_file("tests/data/does_not_exist.onnx")
+			.expect_err("committing a missing file should fail");
+		assert_eq!(err.code(), ErrorCode::NoSuchFile);
+		Ok(())
+	}
 
-		let agent = Config::builder()
-			.tls_config(
-				TlsConfig::builder()
-					.root_certs(if cfg!(any(feature = "tls-rustls", feature = "tls-rustls-no-provider")) {
-						RootCerts::WebPki
-					} else {
-						RootCerts::PlatformVerifier
-					})
-					.provider(if cfg!(any(feature = "tls-rustls", feature = "tls-rustls-no-provider")) {
-						TlsProvider::Rustls
-					} else if cfg!(any(feature = "tls-native", feature = "tls-native-vendored")) {
-						TlsProvider::NativeTls
-					} else {
-						return Err(Error::new("No TLS provider configured. When using `fetch-models` with HTTPS URLs, a `tls-*` feature must be enabled."));
-					})
-					.build()
-			)
-			.build()
-			.new_agent();
+	#[test]
+	fn test_commit_invalid_model() -> Result<()> {
+		let mut builder = Session::builder()?;
+		assert!(builder.commit_from_memory(b"definitely not a model").is_err());
+		assert!(builder.commit_from_memory_directly(b"definitely not a model").is_err());
+		let model = fs::read("tests/data/upsample.onnx").expect("failed to read model");
+		builder.commit_from_memory(&model)?;
+		Ok(())
+	}
 
-		let resp = agent.get(url).call().map_err(|e| Error::new(format!("Error downloading to file: {e}")))?;
+	#[test]
+	fn test_commit_canceled() -> Result<()> {
+		let builder = Session::builder()?;
+		let canceler = builder.canceler();
+		canceler.cancel()?;
+		let err = builder
+			.clone()
+			.commit_from_file("tests/data/upsample.onnx")
+			.expect_err("commit should have been canceled");
+		assert_eq!(err.code(), ErrorCode::ModelLoadCanceled);
 
-		let len = resp
-			.headers()
-			.get("Content-Length")
-			.and_then(|h| h.to_str().ok())
-			.and_then(|s| s.parse::<usize>().ok())
-			.expect("Missing Content-Length header");
-		crate::info!(len, "Downloading {} bytes", len);
-
-		let mut reader = resp.into_body().into_with_config().limit(u64::MAX).reader();
-		let temp_filepath = download_dir.join(format!("tmp_{}.{model_filename}", ort_sys::internal::random_identifier()));
-
-		let f = std::fs::File::create(&temp_filepath).expect("Failed to create model file");
-		let mut writer = std::io::BufWriter::new(f);
-
-		let bytes_io_count = std::io::copy(&mut reader, &mut writer).map_err(Error::wrap)?;
-		if bytes_io_count != len as u64 {
-			return Err(Error::new(format!("Failed to download entire model; file only has {bytes_io_count} bytes, expected {len}")));
-		}
-
-		drop(writer);
-
-		match std::fs::rename(&temp_filepath, &model_filepath) {
-			Ok(()) => Ok(model_filepath),
-			Err(e) => {
-				if model_filepath.exists() {
-					let _ = std::fs::remove_file(temp_filepath);
-					Ok(model_filepath)
-				} else {
-					Err(Error::new(format!("Failed to download model: {e}")))
-				}
-			}
-		}
+		drop(builder);
+		canceler.cancel()?;
+		Ok(())
 	}
 }

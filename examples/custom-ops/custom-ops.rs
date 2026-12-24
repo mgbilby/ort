@@ -7,7 +7,7 @@ use ort::{
 struct CustomOpOne;
 
 impl Operator for CustomOpOne {
-	type Kernel<'attr> = BoxedKernel<'attr>;
+	type Kernel = BoxedKernel;
 
 	fn name(&self) -> &str {
 		"CustomOpOne"
@@ -21,7 +21,7 @@ impl Operator for CustomOpOne {
 		[OperatorOutput::required(TensorElementType::Float32)]
 	}
 
-	fn create_kernel<'attr>(&self, _: &KernelContext<'attr>) -> ort::Result<Self::Kernel<'attr>> {
+	fn create_kernel(&self, _: &KernelContext) -> ort::Result<Self::Kernel> {
 		Ok(Box::new(|ctx: &ComputeContext| {
 			let x = ctx.input(0)?.unwrap();
 			let y = ctx.input(1)?.unwrap();
@@ -45,7 +45,7 @@ impl Operator for CustomOpOne {
 struct CustomOpTwo;
 
 impl Operator for CustomOpTwo {
-	type Kernel<'attr> = BoxedKernel<'attr>;
+	type Kernel = BoxedKernel;
 
 	const INPLACES: &[(u32, u32)] = &[(0, 0)];
 
@@ -61,7 +61,7 @@ impl Operator for CustomOpTwo {
 		[OperatorOutput::required(TensorElementType::Int32)]
 	}
 
-	fn create_kernel<'attr>(&self, _: &KernelContext<'attr>) -> ort::Result<Self::Kernel<'attr>> {
+	fn create_kernel(&self, _: &KernelContext) -> ort::Result<Self::Kernel> {
 		Ok(Box::new(|ctx: &ComputeContext| {
 			let x = ctx.input(0)?.unwrap();
 			let (x_shape, x) = x.try_extract_tensor::<f32>()?;
@@ -76,8 +76,7 @@ impl Operator for CustomOpTwo {
 }
 
 fn main() -> ort::Result<()> {
-	let env = ort::init().build()?;
-	let mut session = Session::builder(&env)?
+	let session = Session::builder()?
 		.with_operators(OperatorDomain::new("test.customop")?.add(CustomOpOne)?.add(CustomOpTwo)?)?
 		.commit_from_file("tests/data/custom_op_test.onnx")?;
 

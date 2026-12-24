@@ -1,15 +1,18 @@
-use ort::environment::Environment;
 #[allow(unused)]
 use ort::ep::*;
 
-pub fn get_env() -> ort::Result<Environment> {
+pub fn init() -> ort::Result<()> {
 	#[cfg(feature = "backend-candle")]
-	ort::set_api(ort_candle::api());
+	unsafe {
+		ort::set_api(ort_candle::api())
+	};
 	#[cfg(feature = "backend-tract")]
-	ort::set_api(ort_tract::api());
+	unsafe {
+		ort::set_api(ort_tract::api())
+	};
 
 	#[cfg(all(not(feature = "backend-candle"), not(feature = "backend-tract")))]
-	ort::init()
+	let _ = ort::init()
 		.with_execution_providers([
 			#[cfg(feature = "tensorrt")]
 			TensorRT::default().build(),
@@ -48,5 +51,7 @@ pub fn get_env() -> ort::Result<Environment> {
 			#[cfg(feature = "webgpu")]
 			WebGPU::default().build()
 		])
-		.build()
+		.commit();
+
+	Ok(())
 }

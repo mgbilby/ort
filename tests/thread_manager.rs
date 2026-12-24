@@ -47,7 +47,7 @@ impl ThreadManager for StdThreadManager {
 		Ok(StdThread::spawn(work, &self.stats))
 	}
 
-	fn join(thread: Self::Thread) -> ort::Result<()> {
+	fn join(&self, thread: Self::Thread) -> ort::Result<()> {
 		thread.join();
 		Ok(())
 	}
@@ -57,17 +57,19 @@ impl ThreadManager for StdThreadManager {
 fn global_thread_manager() -> ort::Result<()> {
 	let stats = Arc::new(ThreadStats { active_threads: AtomicUsize::new(0) });
 
-	let env = ort::init()
+	let _ = ort::init()
 		.with_name("integration_test")
-		.with_global_thread_pool(
-			GlobalThreadPoolOptions::default()
+		.with_global_thread_pool({
+			let mut options = GlobalThreadPoolOptions::default();
+			options
 				.with_inter_threads(4)?
 				.with_intra_threads(2)?
-				.with_thread_manager(StdThreadManager { stats: Arc::clone(&stats) })?
-		)
-		.build()?;
+				.with_thread_manager(StdThreadManager { stats: Arc::clone(&stats) })?;
+			options
+		})
+		.commit();
 
-	let _session = Session::builder(&env)?.commit_from_file("tests/data/upsample.ort")?;
+	let _session = Session::builder()?.commit_from_file("tests/data/upsample.ort")?;
 
 	assert_eq!(stats.active_threads.load(Ordering::Acquire), 4);
 

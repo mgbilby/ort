@@ -1,22 +1,11 @@
 use std::sync::{Arc, Mutex};
 
-use ort::{environment::Environment, logging::LogLevel, session::Session};
+use ort::{
+	logging::{LogLevel, LogRecord, Logger},
+	session::Session
+};
 
 type Seen = Arc<Mutex<Vec<(String, String)>>>;
-
-// Build the environment in its own frame so the builder's stack slot is gone once this returns.
-#[inline(never)]
-fn build_env(seen: &Seen) -> ort::Result<Environment> {
-	ort::init()
-		.with_name("logger-test")
-		.with_logger(Arc::new({
-			let seen = Arc::clone(seen);
-			move |_level: LogLevel, category: &str, _id: &str, code_location: &str, _message: &str| {
-				seen.lock().unwrap().push((category.to_string(), code_location.to_string()));
-			}
-		}))
-		.build()
-}
 
 #[inline(never)]
 fn clobber_stack() {
@@ -26,12 +15,26 @@ fn clobber_stack() {
 
 #[test]
 fn environment_custom_logger() -> ort::Result<()> {
+	struct TestLogger(Seen);
+	impl Logger for TestLogger {
+		fn level(&self) -> LogLevel {
+			LogLevel::Verbose
+		}
+		fn log(&self, record: &LogRecord<'_>) {
+			self.0
+				.lock()
+				.unwrap()
+				.push((record.category.unwrap_or("!").to_string(), record.file.unwrap_or("!").to_string()));
+		}
+	}
+
 	let seen = Seen::default();
-	let env = build_env(&seen)?;
+	let _ = ort::init().with_name("logger-test").with_logger(TestLogger(Arc::clone(&seen))).commit();
+
 	clobber_stack();
 	let logged_during_build = seen.lock().unwrap().len();
 
-	let _session = Session::builder(&env)?
+	let _session = Session::builder()?
 		.with_log_level(LogLevel::Verbose)?
 		.commit_from_file("tests/data/upsample.onnx")?;
 

@@ -8,7 +8,7 @@ import Ort from '../../components/Ort';
 ## Supported APIs
 - ✅ `ort::init`
 - 🔷 `ort::environment::EnvironmentBuilder`
-    - `EnvironmentBuilder::build`
+    - `EnvironmentBuilder::commit`
 - 🔷 `ort::memory::Allocator`
     - `Allocator::default`
     - `Allocator::memory_info`
@@ -23,7 +23,6 @@ import Ort from '../../components/Ort';
     - `SessionBuilder::commit_from_file`
     - `SessionBuilder::commit_from_memory`
     - `SessionBuilder::commit_from_memory_directly`
-    - `SessionBuilder::commit_from_url`
     - `SessionBuilder::with_optimization_level`
 - ✅ `ort::value::DynValue`, `ort::value::DynValueRef`, `ort::value::DynValueRefMut`
     - Only `Tensor` types are supported.
@@ -60,8 +59,8 @@ Use [`ort::set_api`](https://docs.rs/ort/latest/ort/fn.set_api.html) to use the 
 
 ```rs filename="main.rs"
 fn main() {
-    // This should run as early in your application as possible - before you ever use `ort`!
-    ort::set_api(ort_tract::api());
+    // This must run as early in your application as possible - before you ever use `ort`!
+    unsafe { ort::set_api(ort_tract::api()) };
 }
 ```
 
